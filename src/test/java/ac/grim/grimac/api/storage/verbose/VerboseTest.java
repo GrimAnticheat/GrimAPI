@@ -4,6 +4,7 @@ import org.junit.jupiter.api.Test;
 
 import java.util.List;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
@@ -43,6 +44,33 @@ class VerboseTest {
         assertEquals(
                 "pos=-30000000, -64, 29999999, cursor=0.5, 1.0, -0.25, id=-1234567890123",
                 v.render(data, CTX));
+    }
+
+    @Test
+    void mcPosRoundTripsTheSigned26BitLimitsOnBothAxes() {
+        Verbose v = Verbose.of("{mcpos}");
+        int[] limits = {-33_554_432, 33_554_431};
+        for (int x : limits) {
+            for (int z : limits) {
+                byte[] data = v.write(new VerboseBuf()).mcPos(x, -64, z).end().toByteArray();
+                assertEquals(x + ", -64, " + z, v.render(data, CTX));
+            }
+        }
+    }
+
+    @Test
+    void mcPosRejectsOutOfRangeCoordinatesWithoutAdvancingTheWriter() {
+        Verbose v = Verbose.of("{mcpos}");
+        Verbose.Writer writer = v.write(new VerboseBuf());
+        assertThrows(IllegalArgumentException.class, () -> writer.mcPos(-33_554_433, 0, 0));
+        assertThrows(IllegalArgumentException.class, () -> writer.mcPos(33_554_432, 0, 0));
+        assertThrows(IllegalArgumentException.class, () -> writer.mcPos(0, 0, -33_554_433));
+        assertThrows(IllegalArgumentException.class, () -> writer.mcPos(0, 0, 33_554_432));
+
+        // Original wire format: packed X/Z 0x7ffffff followed by zigzag Y = 3.
+        byte[] existingPayload = {(byte) 0xff, (byte) 0xff, (byte) 0xff, 0x3f, 0x03};
+        assertArrayEquals(existingPayload, writer.mcPos(1, -2, -1).end().toByteArray());
+        assertEquals("1, -2, -1", v.render(existingPayload, CTX));
     }
 
     @Test
