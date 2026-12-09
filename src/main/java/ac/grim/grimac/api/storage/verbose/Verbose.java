@@ -330,7 +330,8 @@ public final class Verbose {
      * immediately instead of storing an undecodable payload.
      */
     public static final class Writer {
-        private static final int MC_POS_LIMIT = (1 << 25) - 1; // signed 26-bit
+        private static final int MC_POS_MIN = -(1 << 25);
+        private static final int MC_POS_MAX = (1 << 25) - 1;
 
         private final @NotNull Verbose owner;
         private final @NotNull VerboseBuf buf;
@@ -394,7 +395,7 @@ public final class Verbose {
          * border) plus Y as a zigzag varint.
          */
         public @NotNull Writer mcPos(int x, int y, int z) {
-            if (x < -MC_POS_LIMIT || x > MC_POS_LIMIT || z < -MC_POS_LIMIT || z > MC_POS_LIMIT) {
+            if (x < MC_POS_MIN || x > MC_POS_MAX || z < MC_POS_MIN || z > MC_POS_MAX) {
                 throw new IllegalArgumentException("mcPos x/z out of 26-bit range: " + x + ", " + z);
             }
             expect(VerboseSchema.TypeTag.VL);
