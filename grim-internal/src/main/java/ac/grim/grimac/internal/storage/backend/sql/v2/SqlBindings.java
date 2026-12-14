@@ -38,6 +38,20 @@ public final class SqlBindings {
                             int parameterIndex,
                             @NotNull EncodeShape.FieldDef field,
                             @Nullable Object value) throws SQLException {
+        boolean nativeUuid = false;
+        if (value != null && field.javaType() == UUID.class) {
+            try {
+                nativeUuid = ps.getConnection().getMetaData().getDriverName()
+                        .toLowerCase(java.util.Locale.ROOT).contains("postgresql");
+            } catch (SQLException ignored) {
+                // Older drivers may not provide metadata. Preserve binary UUID binding.
+            }
+        }
+        bind(ps, parameterIndex, field, value, nativeUuid);
+    }
+
+    static void bind(@NotNull PreparedStatement ps, int parameterIndex, @NotNull EncodeShape.FieldDef field,
+                     @Nullable Object value, boolean nativeUuid) throws SQLException {
         Class<?> t = field.javaType();
         if (value == null) {
             if (t.isPrimitive()) {
@@ -66,13 +80,7 @@ public final class SqlBindings {
             ps.setString(parameterIndex, (String) value);
         } else if (t == UUID.class) {
             UUID uuid = (UUID) value;
-            // Detect native UUID support by checking if the connection
-            // is Postgres (the only JDBC driver with native UUID type).
-            // All others (MySQL, SQLite, H2) store UUIDs as BINARY(16).
-            String driverName = "";
-            try { driverName = ps.getConnection().getMetaData().getDriverName(); }
-            catch (SQLException ignored) {}
-            if (driverName.toLowerCase(java.util.Locale.ROOT).contains("postgresql")) {
+            if (nativeUuid) {
                 ps.setObject(parameterIndex, uuid);
             } else {
                 java.nio.ByteBuffer buf = java.nio.ByteBuffer.allocate(16);

@@ -14,8 +14,6 @@ import ac.grim.grimac.api.storage.codec.Nullable;
 import ac.grim.grimac.api.storage.codec.Partition;
 import ac.grim.grimac.api.storage.codec.Persistent;
 import ac.grim.grimac.api.storage.codec.PreserveOnNonNull;
-import ac.grim.grimac.api.storage.codec.SearchType;
-import ac.grim.grimac.api.storage.codec.Searchable;
 import ac.grim.grimac.api.storage.codec.Sentinel;
 import ac.grim.grimac.api.storage.codec.Timestamp;
 import ac.grim.grimac.api.storage.codec.Transient;
@@ -53,8 +51,7 @@ public final class CodecIntrospection {
      * @throws IllegalArgumentException on any spec violation: not a record,
      *         missing {@link Persistent}, missing or duplicate {@link Id},
      *         multiple {@link Timestamp} fields, {@link Nullable} on a
-     *         primitive component, boxed numeric on a primitive type tag,
-     *         {@link Searchable} with an incompatible Java type, or
+     *         primitive component, boxed numeric on a primitive type tag, or
      *         {@link Name} value that's already taken by another component.
      */
     public static @NotNull EncodeShape inspect(@NotNull Class<?> recordType) {
@@ -86,7 +83,6 @@ public final class CodecIntrospection {
         String timestampField = null;
         List<String> partitionFields = new ArrayList<>();
         List<String> indexedFields = new ArrayList<>();
-        List<String> searchableFields = new ArrayList<>();
 
         for (int componentIndex = 0; componentIndex < components.length; componentIndex++) {
             RecordComponent c = components[componentIndex];
@@ -128,16 +124,6 @@ public final class CodecIntrospection {
                         + ") not supported as a persistent field — use the primitive form");
             }
 
-            SearchType searchType = null;
-            int vectorDim = 0;
-            Searchable searchable = c.getAnnotation(Searchable.class);
-            if (searchable != null) {
-                searchType = searchable.value();
-                vectorDim = searchable.dimension();
-                validateSearchableType(recordType, c, searchType, vectorDim);
-                searchableFields.add(name);
-            }
-
             switch (kind) {
                 case ID -> {
                     if (idField != null) {
@@ -165,7 +151,7 @@ public final class CodecIntrospection {
 
             MergeResolution merge = resolveMergeMode(recordType, c, kind, nullable, javaType);
 
-            fields.add(new FieldDef(name, javaType, kind, nullable, searchType, vectorDim, componentIndex,
+            fields.add(new FieldDef(name, javaType, kind, nullable, componentIndex,
                 merge.mode(), merge.sentinel()));
         }
 
@@ -202,7 +188,7 @@ public final class CodecIntrospection {
         // array correctly when there are interspersed or trailing transient
         // fields. Derived from the reflective component array, not from
         // max(recordIndex)+1 (which undercounts trailing transients).
-        return new EncodeShape(idField, timestampField, partitionFields, indexedFields, searchableFields, fields,
+        return new EncodeShape(idField, timestampField, partitionFields, indexedFields, fields,
                 /*totalComponentCount=*/ components.length);
     }
 
@@ -235,7 +221,6 @@ public final class CodecIntrospection {
                 || c.isAnnotationPresent(Partition.class)
                 || c.isAnnotationPresent(Timestamp.class)
                 || c.isAnnotationPresent(Indexed.class)
-                || c.isAnnotationPresent(Searchable.class)
                 || c.isAnnotationPresent(Value.class)) {
             throw new IllegalArgumentException(
                 owner.getName() + "." + c.getName()
@@ -321,7 +306,7 @@ public final class CodecIntrospection {
         return t == long.class || t == int.class || t == double.class || t == float.class;
     }
 
-    /** Determine the canonical field role; @Searchable alone defaults to VALUE. */
+    /** Determine the canonical field role. */
     private static @NotNull FieldKind roleOf(@NotNull RecordComponent c, @NotNull Class<?> owner) {
         boolean isId        = c.isAnnotationPresent(Id.class);
         boolean isPartition = c.isAnnotationPresent(Partition.class);
@@ -367,38 +352,6 @@ public final class CodecIntrospection {
     private static boolean isBoxedNumeric(@NotNull Class<?> t) {
         return t == Integer.class || t == Long.class || t == Double.class || t == Float.class
                 || t == Short.class || t == Byte.class;
-    }
-
-    private static void validateSearchableType(
-            @NotNull Class<?> owner,
-            @NotNull RecordComponent c,
-            @NotNull SearchType st,
-            int vectorDim) {
-        Class<?> t = c.getType();
-        switch (st) {
-            case KEYWORD, KEYWORD_PREFIX, TEXT -> {
-                if (t != String.class) {
-                    throw new IllegalArgumentException(
-                        owner.getName() + "." + c.getName() + ": @Searchable(" + st + ") requires String, got " + t.getName());
-                }
-            }
-            case NUMERIC -> {
-                if (t != int.class && t != long.class && t != double.class && t != float.class) {
-                    throw new IllegalArgumentException(
-                        owner.getName() + "." + c.getName() + ": @Searchable(NUMERIC) requires int/long/double/float primitive, got " + t.getName());
-                }
-            }
-            case VECTOR -> {
-                if (t != float[].class) {
-                    throw new IllegalArgumentException(
-                        owner.getName() + "." + c.getName() + ": @Searchable(VECTOR) requires float[], got " + t.getName());
-                }
-                if (vectorDim <= 0) {
-                    throw new IllegalArgumentException(
-                        owner.getName() + "." + c.getName() + ": @Searchable(VECTOR) requires dimension > 0");
-                }
-            }
-        }
     }
 
     /** snake_case the camelCase Java component name. {@code occurredEpochMs} -> {@code occurred_epoch_ms}. */

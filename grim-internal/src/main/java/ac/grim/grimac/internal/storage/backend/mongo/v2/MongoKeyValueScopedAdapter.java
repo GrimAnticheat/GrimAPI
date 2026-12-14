@@ -11,6 +11,7 @@ import ac.grim.grimac.api.storage.kind.Operation;
 import ac.grim.grimac.api.storage.kind.ops.KeyValueScopedOps;
 import ac.grim.grimac.api.storage.registry.Migration;
 import ac.grim.grimac.api.storage.registry.StoreId;
+import ac.grim.grimac.internal.storage.core.WriteGuard;
 import com.mongodb.client.MongoCollection;
 import com.mongodb.client.MongoDatabase;
 import com.mongodb.client.model.Filters;
@@ -20,10 +21,12 @@ import org.bson.conversions.Bson;
 import org.jetbrains.annotations.ApiStatus;
 import org.jetbrains.annotations.NotNull;
 
+import java.nio.charset.StandardCharsets;
 import java.util.EnumSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.logging.Logger;
 
@@ -61,22 +64,6 @@ public final class MongoKeyValueScopedAdapter implements KindAdapter<KeyValueSco
     private static final String UPDATED_FIELD    = "updated_at";
     private static final int NAMESPACE_EXISTS = 48;
 
-    /**
-     * Validate KV keys. Mongo's field-name parser treats {@code .} as a path
-     * separator inside {@code $set: {"values.<k>": ...}}; if {@code k}
-     * literally contained {@code .}, the update would write a nested
-     * sub-document instead of a single leaf. {@code $} is reserved as an
-     * operator prefix in many contexts. Reject both at the adapter
-     * boundary so the bug surfaces at the call site, not in mysterious
-     * read-side mismatch.
-     */
-    private static @NotNull String requireValidKey(@NotNull String key) {
-        if (key.isEmpty())          throw new IllegalArgumentException("KV key must be non-empty");
-        if (key.indexOf('.') >= 0)  throw new IllegalArgumentException("KV key may not contain '.': " + key);
-        if (key.startsWith("$"))    throw new IllegalArgumentException("KV key may not start with '$': " + key);
-        return key;
-    }
-
     private final @NotNull MongoDatabase db;
     private final Map<String, MongoCollection<Document>> collections = new ConcurrentHashMap<>();
 
@@ -105,10 +92,12 @@ public final class MongoKeyValueScopedAdapter implements KindAdapter<KeyValueSco
 
     @Override
     public void ensureStore(@NotNull StoreId id, @NotNull KeyValueScoped<?, ?> kind) throws BackendException {
-        String coll = id.name();
+        String coll = id.physicalName();
         try {
             if (!collectionExists(coll)) {
+                new MongoV6Migration(db, coll).requireFresh();
                 try {
+                    WriteGuard.verify();
                     db.createCollection(coll);
                 } catch (com.mongodb.MongoCommandException mce) {
                     if (mce.getErrorCode() != NAMESPACE_EXISTS) throw mce;
@@ -126,7 +115,8 @@ public final class MongoKeyValueScopedAdapter implements KindAdapter<KeyValueSco
     @Override
     public void dropStore(@NotNull StoreId id, @NotNull KeyValueScoped<?, ?> kind) throws BackendException {
         try {
-            db.getCollection(id.name()).drop();
+            WriteGuard.verify();
+            db.getCollection(id.physicalName()).drop();
             collections.remove(id.qualified());
         } catch (RuntimeException e) {
             throw new BackendException("failed to drop " + id, e);
@@ -148,10 +138,10 @@ public final class MongoKeyValueScopedAdapter implements KindAdapter<KeyValueSco
     public <R> R execute(@NotNull StoreId id, @NotNull KeyValueScoped<?, ?> kind, @NotNull Operation<R> op) throws BackendException {
         try {
             if (op instanceof KeyValueScopedOps.GetOp<?, ?> g) {
-                return (R) get(id, g);
+                return (R) get(id, kind, g);
             }
             if (op instanceof KeyValueScopedOps.GetAllOp<?, ?> g) {
-                return (R) getAll(id, g);
+                return (R) getAll(id, kind, g);
             }
             if (op instanceof KeyValueScopedOps.PutOp<?, ?> p) {
                 put(id, p);
@@ -190,72 +180,87 @@ public final class MongoKeyValueScopedAdapter implements KindAdapter<KeyValueSco
 
     // ============================== ops ==============================
 
-    private java.util.Optional<Object> get(@NotNull StoreId id, @NotNull KeyValueScopedOps.GetOp<?, ?> op) {
-        String key = requireValidKey(op.key());
+    private Optional<Object> get(@NotNull StoreId id, @NotNull KeyValueScoped<?, ?> kind,
+                                 @NotNull KeyValueScopedOps.GetOp<?, ?> op) {
+        String key = KeyValueScoped.validateKey(op.key());
         Document doc = coll(id).find(idFilter(op.scope(), op.scopeKey())).first();
-        if (doc == null) return java.util.Optional.empty();
+        if (doc == null) return Optional.empty();
         Document values = doc.get(VALUES_FIELD, Document.class);
-        if (values == null) return java.util.Optional.empty();
+        if (values == null) return Optional.empty();
         Object raw = values.get(key);
-        return raw == null ? java.util.Optional.empty() : java.util.Optional.of(unwrapBinary(raw));
+        return raw == null ? Optional.empty() : Optional.of(decodeValue(kind, raw));
     }
 
-    private @NotNull Map<String, Object> getAll(@NotNull StoreId id, @NotNull KeyValueScopedOps.GetAllOp<?, ?> op) {
+    private @NotNull Map<String, Object> getAll(@NotNull StoreId id, @NotNull KeyValueScoped<?, ?> kind,
+                                                @NotNull KeyValueScopedOps.GetAllOp<?, ?> op) {
         Document doc = coll(id).find(idFilter(op.scope(), op.scopeKey())).first();
         if (doc == null) return Map.of();
         Document values = doc.get(VALUES_FIELD, Document.class);
         if (values == null) return Map.of();
         Map<String, Object> out = new LinkedHashMap<>(values.size());
         for (Map.Entry<String, Object> e : values.entrySet()) {
-            out.put(e.getKey(), unwrapBinary(e.getValue()));
+            out.put(e.getKey(), decodeValue(kind, e.getValue()));
         }
         return out;
     }
 
+    private static @NotNull Object decodeValue(@NotNull KeyValueScoped<?, ?> kind, @NotNull Object raw) {
+        Object unboxed = unwrapBinary(raw);
+        if (kind.valueType() == String.class && unboxed instanceof byte[] b) {
+            return new String(b, StandardCharsets.UTF_8);
+        }
+        if (kind.valueType() == byte[].class && unboxed instanceof String s) {
+            return s.getBytes(StandardCharsets.UTF_8);
+        }
+        return unboxed;
+    }
+
     private void put(@NotNull StoreId id, @NotNull KeyValueScopedOps.PutOp<?, ?> op) {
-        String key = requireValidKey(op.key());
+        String key = KeyValueScoped.validateKey(op.key());
         if (op.value() == null) {
             throw new IllegalArgumentException("KV PutOp value must be non-null; use RemoveOp for deletion");
         }
-        Document filter = compositeId(op.scope(), op.scopeKey());
-        coll(id).updateOne(
-            idFilter(op.scope(), op.scopeKey()),
-            new Document("$set",
-                new Document(VALUES_FIELD + "." + key, wrapValue(op.value()))
-                    .append(UPDATED_FIELD, System.currentTimeMillis()))
-                .append("$setOnInsert", new Document("_id", filter)),
-            new UpdateOptions().upsert(true));
+        putValues(id, op.scope(), op.scopeKey(), new Document(VALUES_FIELD + "." + key, wrapValue(op.value())));
     }
 
     private void putAll(@NotNull StoreId id, @NotNull KeyValueScopedOps.PutAllOp<?, ?> op) {
         if (op.values().isEmpty()) return;
-        Document filter = compositeId(op.scope(), op.scopeKey());
         Document setOps = new Document();
         for (Map.Entry<String, ?> e : op.values().entrySet()) {
-            String key = requireValidKey(e.getKey());
+            String key = KeyValueScoped.validateKey(e.getKey());
             if (e.getValue() == null) {
                 throw new IllegalArgumentException("KV PutAllOp value for key '" + key + "' must be non-null");
             }
             setOps.append(VALUES_FIELD + "." + key, wrapValue(e.getValue()));
         }
-        setOps.append(UPDATED_FIELD, System.currentTimeMillis());
-        coll(id).updateOne(
-            idFilter(op.scope(), op.scopeKey()),
-            new Document("$set", setOps)
-                .append("$setOnInsert", new Document("_id", filter)),
+        putValues(id, op.scope(), op.scopeKey(), setOps);
+    }
+
+    private void putValues(StoreId id, Object scope, String scopeKey, Document values) {
+        Document filter = compositeId(scope, scopeKey);
+        values.append(UPDATED_FIELD, System.currentTimeMillis());
+        WriteGuard.verify();
+        coll(id).updateOne(Filters.eq("_id", filter),
+            new Document("$set", values).append("$setOnInsert", new Document("_id", filter)),
             new UpdateOptions().upsert(true));
     }
 
     private void remove(@NotNull StoreId id, @NotNull KeyValueScopedOps.RemoveOp<?> op) {
-        String key = requireValidKey(op.key());
-        coll(id).updateOne(
-            idFilter(op.scope(), op.scopeKey()),
+        removeValue(id, op.scope(), op.scopeKey(), KeyValueScoped.validateKey(op.key()));
+    }
+
+    private void removeValue(StoreId id, Object scope, String scopeKey, String key) {
+        Bson filter = idFilter(scope, scopeKey);
+        WriteGuard.verify();
+        coll(id).updateOne(filter,
             new Document("$unset", new Document(VALUES_FIELD + "." + key, ""))
                 .append("$set", new Document(UPDATED_FIELD, System.currentTimeMillis())));
     }
 
     private void removeAll(@NotNull StoreId id, @NotNull KeyValueScopedOps.RemoveAllOp<?> op) {
-        coll(id).deleteOne(idFilter(op.scope(), op.scopeKey()));
+        Bson filter = idFilter(op.scope(), op.scopeKey());
+        WriteGuard.verify();
+        coll(id).deleteOne(filter);
     }
 
     private long count(@NotNull StoreId id, @NotNull KeyValueScopedOps.CountOp<?> op) {
@@ -284,25 +289,15 @@ public final class MongoKeyValueScopedAdapter implements KindAdapter<KeyValueSco
                     throw new IllegalStateException(
                         "KeyValueEvent missing scope/scopeKey/key on " + id);
                 }
-                requireValidKey(key);
+                KeyValueScoped.validateKey(key);
                 if (!event.remove && event.value == null) {
                     throw new IllegalStateException(
                         "KeyValueEvent.value is null and event.remove is false on " + id + " (key=" + key + ")");
                 }
                 if (event.remove) {
-                    coll(id).updateOne(
-                        idFilter(scope, scopeKey),
-                        new Document("$unset", new Document(VALUES_FIELD + "." + key, ""))
-                            .append("$set", new Document(UPDATED_FIELD, System.currentTimeMillis())));
+                    removeValue(id, scope, scopeKey, key);
                 } else {
-                    Document filter = compositeId(scope, scopeKey);
-                    coll(id).updateOne(
-                        idFilter(scope, scopeKey),
-                        new Document("$set",
-                            new Document(VALUES_FIELD + "." + key, wrapValue(event.value))
-                                .append(UPDATED_FIELD, System.currentTimeMillis()))
-                            .append("$setOnInsert", new Document("_id", filter)),
-                        new UpdateOptions().upsert(true));
+                    putValues(id, scope, scopeKey, new Document(VALUES_FIELD + "." + key, wrapValue(event.value)));
                 }
             } catch (RuntimeException e) {
                 throw new BackendException("kv handler failed for " + id, e);
@@ -322,7 +317,7 @@ public final class MongoKeyValueScopedAdapter implements KindAdapter<KeyValueSco
     }
 
     private @NotNull MongoCollection<Document> coll(@NotNull StoreId id) {
-        return collections.computeIfAbsent(id.qualified(), k -> db.getCollection(id.name()));
+        return collections.computeIfAbsent(id.qualified(), k -> db.getCollection(id.physicalName()));
     }
 
     private static @NotNull Bson idFilter(@NotNull Object scope, @NotNull String scopeKey) {

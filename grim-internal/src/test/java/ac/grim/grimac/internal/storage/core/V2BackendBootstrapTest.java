@@ -2,7 +2,7 @@ package ac.grim.grimac.internal.storage.core;
 
 import ac.grim.grimac.api.storage.backend.BackendConfig;
 import ac.grim.grimac.api.storage.backend.BackendContext;
-import ac.grim.grimac.api.storage.category.Categories;
+import ac.grim.grimac.api.storage.category.BuiltinStores;
 import ac.grim.grimac.api.storage.category.Category;
 import ac.grim.grimac.api.storage.config.TableNames;
 import ac.grim.grimac.api.storage.event.PlayerIdentityEvent;
@@ -18,9 +18,11 @@ import ac.grim.grimac.api.storage.model.SessionRecord;
 import ac.grim.grimac.api.storage.model.ViolationRecord;
 import ac.grim.grimac.api.storage.registry.StoreId;
 import ac.grim.grimac.internal.storage.backend.mongo.MongoBackendConfig;
-import ac.grim.grimac.internal.storage.backend.mongo.v2.MongoBackendV2;
+import ac.grim.grimac.internal.storage.backend.mongo.v2.MongoBackend;
 import ac.grim.grimac.internal.storage.backend.mongo.v2.MongoMigrationContext;
 import ac.grim.grimac.internal.storage.category.V2BuiltinKinds;
+import com.mongodb.ConnectionString;
+import com.mongodb.ServerAddress;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
 import com.mongodb.client.MongoDatabase;
@@ -68,20 +70,22 @@ class V2BackendBootstrapTest {
         String dbName = System.getProperty("GRIM_V2_SMOKE_DB", System.getenv("GRIM_V2_SMOKE_DB"));
         Assumptions.assumeTrue(dbName != null && !dbName.isEmpty(),
             "set GRIM_V2_SMOKE_DB to the populated test database (e.g. grim_storage_test_19_4)");
-        assumeReachable("localhost", 27017);
+        String uri = System.getProperty("grim.test.mongo.uri", MONGO_CS);
+        ServerAddress address = new ServerAddress(new ConnectionString(uri).getHosts().get(0));
+        assumeReachable(address.getHost(), address.getPort());
 
         Logger logger = Logger.getLogger("V2BackendBootstrapTest");
 
         MongoBackendConfig cfg = new MongoBackendConfig(
-            MONGO_CS, dbName, 64, TableNames.DEFAULTS);
-        MongoBackendV2 backend = new MongoBackendV2(cfg);
+            uri, dbName, 64, TableNames.DEFAULTS);
+        MongoBackend backend = new MongoBackend(cfg);
         backend.init(new BackendContext() {
             @Override public Logger logger() { return logger; }
             @Override public Path dataDirectory() { return Path.of("/tmp"); }
             @Override public BackendConfig config() { return cfg; }
         });
 
-        try (MongoClient probe = MongoClients.create(MONGO_CS)) {
+        try (MongoClient probe = MongoClients.create(uri)) {
             MongoDatabase db = probe.getDatabase(dbName);
             MongoMigrationContext mctx = new MongoMigrationContext(db, logger);
 
@@ -94,11 +98,11 @@ class V2BackendBootstrapTest {
             Entity<UUID, PlayerIdentityEvent, PlayerIdentity> playersKind = V2BuiltinKinds.players();
 
             Map<Category<?>, V2BackendBootstrap.Binding<?>> bindings = new LinkedHashMap<>();
-            bindings.put(Categories.VIOLATION,
+            bindings.put(BuiltinStores.VIOLATIONS,
                 new V2BackendBootstrap.Binding<>(StoreId.grim("grim_violations"), violationsKind));
-            bindings.put(Categories.SESSION,
+            bindings.put(BuiltinStores.SESSIONS,
                 new V2BackendBootstrap.Binding<>(StoreId.grim("grim_sessions"), sessionsKind));
-            bindings.put(Categories.PLAYER_IDENTITY,
+            bindings.put(BuiltinStores.PLAYER_IDENTITIES,
                 new V2BackendBootstrap.Binding<>(StoreId.grim("grim_players"), playersKind));
 
             V2Routes.Builder routesB = V2Routes.builder();
@@ -111,9 +115,9 @@ class V2BackendBootstrapTest {
             }
 
             V2Routes routes = routesB.build();
-            assertTrue(routes.contains(Categories.VIOLATION),  "VIOLATION route registered");
-            assertTrue(routes.contains(Categories.SESSION),    "SESSION route registered");
-            assertTrue(routes.contains(Categories.PLAYER_IDENTITY), "PLAYER_IDENTITY route registered");
+            assertTrue(routes.contains(BuiltinStores.VIOLATIONS),  "VIOLATION route registered");
+            assertTrue(routes.contains(BuiltinStores.SESSIONS),    "SESSION route registered");
+            assertTrue(routes.contains(BuiltinStores.PLAYER_IDENTITIES), "PLAYER_IDENTITY route registered");
 
             // Dispatch via the route — same code path DataStoreImpl.execute
             // takes internally. Verifies the (category → adapter + storeId
@@ -140,10 +144,10 @@ class V2BackendBootstrapTest {
         assertNotNull(anySession, "fixture should have at least one session");
         UUID sessionId = extractUuid(anySession.get("_id"));
 
-        V2Routes.Route sessionRoute = (V2Routes.Route) routes.routeFor(Categories.SESSION);
+        V2Routes.Route sessionRoute = (V2Routes.Route) routes.routeFor(BuiltinStores.SESSIONS);
         assertNotNull(sessionRoute, "SESSION route should be present");
 
-        EntityOps.GetByIdOp op = new EntityOps.GetByIdOp(Categories.SESSION, sessionId);
+        EntityOps.GetByIdOp op = new EntityOps.GetByIdOp(BuiltinStores.SESSIONS, sessionId);
         Optional got = (Optional) sessionRoute.adapter().execute(
             sessionRoute.storeId(), sessionRoute.kind(), op);
         assertTrue(got.isPresent(),
@@ -154,8 +158,8 @@ class V2BackendBootstrapTest {
         org.bson.Document anyPlayer = db.getCollection("grim_players").find().limit(1).first();
         if (anyPlayer != null) {
             UUID playerId = extractUuid(anyPlayer.get("_id"));
-            V2Routes.Route playerRoute = (V2Routes.Route) routes.routeFor(Categories.PLAYER_IDENTITY);
-            EntityOps.GetByIdOp pop = new EntityOps.GetByIdOp(Categories.PLAYER_IDENTITY, playerId);
+            V2Routes.Route playerRoute = (V2Routes.Route) routes.routeFor(BuiltinStores.PLAYER_IDENTITIES);
+            EntityOps.GetByIdOp pop = new EntityOps.GetByIdOp(BuiltinStores.PLAYER_IDENTITIES, playerId);
             Optional pgot = (Optional) playerRoute.adapter().execute(
                 playerRoute.storeId(), playerRoute.kind(), pop);
             assertTrue(pgot.isPresent(),
@@ -168,11 +172,11 @@ class V2BackendBootstrapTest {
         // fixture wrote violations partitioned by session_id, so a
         // CountOp on the migrated timeseries should return a non-zero
         // count for any session that produced violations.
-        V2Routes.Route violationRoute = (V2Routes.Route) routes.routeFor(Categories.VIOLATION);
+        V2Routes.Route violationRoute = (V2Routes.Route) routes.routeFor(BuiltinStores.VIOLATIONS);
         assertNotNull(violationRoute, "VIOLATION route should be present");
         // Pick the session UUID we already extracted above.
         EventStreamOps.CountOp countOp = new EventStreamOps.CountOp(
-            Categories.VIOLATION, "session_id", sessionId);
+            BuiltinStores.VIOLATIONS, "session_id", sessionId);
         Long count = (Long) violationRoute.adapter().execute(
             violationRoute.storeId(), violationRoute.kind(), countOp);
         assertNotNull(count, "CountOp dispatch must return a value");

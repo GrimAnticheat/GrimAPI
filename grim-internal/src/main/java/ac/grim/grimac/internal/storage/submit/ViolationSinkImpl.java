@@ -1,7 +1,7 @@
 package ac.grim.grimac.internal.storage.submit;
 
 import ac.grim.grimac.api.storage.DataStore;
-import ac.grim.grimac.api.storage.category.Categories;
+import ac.grim.grimac.api.storage.category.BuiltinStores;
 import ac.grim.grimac.api.storage.event.ViolationEvent;
 import ac.grim.grimac.api.storage.submit.SubmitResult;
 import ac.grim.grimac.api.storage.submit.ViolationSink;
@@ -11,7 +11,7 @@ import org.jetbrains.annotations.NotNull;
 import java.util.function.Consumer;
 
 /**
- * Non-blocking submit into the DataStore's VIOLATION ring. Ring accounting (drop,
+ * Non-blocking submit into the DataStore's VIOLATIONS ring. Ring accounting (drop,
  * overflow, error) lives on the {@link ac.grim.grimac.internal.storage.core.RingRegistry};
  * this class just forwards.
  */
@@ -28,7 +28,7 @@ public final class ViolationSinkImpl implements ViolationSink {
     @Override
     public @NotNull SubmitResult record(@NotNull Consumer<ViolationEvent> configurer) {
         if (closed) return SubmitResult.DROPPED_SHUTTING_DOWN;
-        store.submit(Categories.VIOLATION, configurer);
+        store.submit(BuiltinStores.VIOLATIONS, configurer);
         // submit() is non-blocking; overflow is reported through metrics.
         return SubmitResult.QUEUED;
     }

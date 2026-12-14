@@ -8,9 +8,7 @@ import ac.grim.grimac.api.storage.check.CheckCatalogRow;
 import ac.grim.grimac.api.storage.kind.Operation;
 import ac.grim.grimac.api.storage.model.ServerStartupRecord;
 import ac.grim.grimac.api.storage.model.VerboseFormat;
-import ac.grim.grimac.api.storage.query.DeleteCriteria;
-import ac.grim.grimac.api.storage.query.Page;
-import ac.grim.grimac.api.storage.query.Query;
+import ac.grim.grimac.api.storage.registry.StoreRegistry;
 import ac.grim.grimac.api.storage.verbose.VerboseBuf;
 import ac.grim.grimac.api.storage.verbose.VerboseFormatter;
 import ac.grim.grimac.api.storage.verbose.VerboseRenderContext;
@@ -176,28 +174,14 @@ class HistoryServiceImplVerboseTest {
 
     private static final class NoopStore implements DataStore {
         @Override public <E> void submit(Category<E> cat, Consumer<E> configurer) {}
-        @Override public <R> CompletionStage<Page<R>> query(Category<?> cat, Query<R> query) {
-            return CompletableFuture.completedStage(Page.empty());
-        }
         @Override public <R> CompletionStage<R> execute(Operation<R> op) {
-            CompletableFuture<R> failed = new CompletableFuture<>();
-            failed.completeExceptionally(new UnsupportedOperationException());
-            return failed;
-        }
-        @Override public <E> CompletionStage<Void> delete(Category<E> cat, DeleteCriteria criteria) {
-            return CompletableFuture.completedStage(null);
+            return CompletableFuture.failedFuture(new UnsupportedOperationException());
         }
         @Override public CompletionStage<DeletionReport> forgetPlayer(UUID uuid) {
             return CompletableFuture.completedStage(DeletionReport.EMPTY);
         }
-        @Override public CompletionStage<Long> countViolationsInSession(UUID sessionId) {
-            return CompletableFuture.completedStage(0L);
-        }
-        @Override public CompletionStage<Long> countUniqueChecksInSession(UUID sessionId) {
-            return CompletableFuture.completedStage(0L);
-        }
-        @Override public CompletionStage<Long> countSessionsByPlayer(UUID player) {
-            return CompletableFuture.completedStage(0L);
+        @Override public StoreRegistry registry() {
+            throw new UnsupportedOperationException();
         }
         @Override public DataStoreMetrics metrics() {
             return new DataStoreMetrics() {

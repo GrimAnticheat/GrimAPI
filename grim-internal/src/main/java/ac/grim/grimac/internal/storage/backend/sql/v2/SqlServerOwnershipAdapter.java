@@ -1,5 +1,6 @@
 package ac.grim.grimac.internal.storage.backend.sql.v2;
 
+import ac.grim.grimac.internal.storage.core.WriteGuard;
 import ac.grim.grimac.api.storage.backend.BackendException;
 import ac.grim.grimac.api.storage.instance.OwnershipClaimResult;
 import ac.grim.grimac.api.storage.instance.OwnershipRenewResult;
@@ -47,8 +48,9 @@ public final class SqlServerOwnershipAdapter implements ServerOwnershipAdapter {
 
     @Override
     public void ensureStore(@NotNull StoreId id) throws BackendException {
-        String table = q(id.name());
+        String table = q(id.physicalName());
         try (Connection c = ds.getConnection(); Statement s = c.createStatement()) {
+            WriteGuard.verify();
             s.executeUpdate("CREATE TABLE IF NOT EXISTS " + table + " ("
                     + q("persistent_id") + " " + textColumnType() + " PRIMARY KEY, "
                     + q("owner_startup_id") + " " + textColumnType() + " NOT NULL, "
@@ -63,7 +65,7 @@ public final class SqlServerOwnershipAdapter implements ServerOwnershipAdapter {
                     + q("server_version") + " " + textColumnType()
                     + ")");
         } catch (SQLException e) {
-            throw new BackendException("failed to ensure server ownership table " + id.name(), e);
+            throw new BackendException("failed to ensure server ownership table " + id.physicalName(), e);
         }
     }
 
@@ -87,14 +89,12 @@ public final class SqlServerOwnershipAdapter implements ServerOwnershipAdapter {
         SQLException lastDuplicate = null;
         for (int attempt = 0; attempt < 3; attempt++) {
             try (Connection c = ds.getConnection()) {
-                boolean originalAutoCommit = c.getAutoCommit();
-                try {
-                    c.setAutoCommit(false);
+                try (SqlTransaction tx = new SqlTransaction(c)) {
                     long now = dbNowEpochMs(c);
                     ServerOwnershipSnapshot previous = select(c, id, persistentId, true).orElse(null);
                     if (previous == null) {
                         insert(c, id, persistentId, startupId, fence, now, now + ttlMs, metadata);
-                        c.commit();
+                        tx.commit();
                         return OwnershipClaimResult.claimed(
                                 persistentId, startupId, fence, now, now + ttlMs, null);
                     }
@@ -105,25 +105,21 @@ public final class SqlServerOwnershipAdapter implements ServerOwnershipAdapter {
                             || previous.closedAtEpochMs() != ServerOwnershipSnapshot.OPEN
                             || previous.leaseExpiresAtEpochMs() <= now;
                     if (!claimable) {
-                        c.commit();
+                        tx.commit();
                         return OwnershipClaimResult.denied(
                                 persistentId, startupId, fence, now, previous);
                     }
 
                     updateOwner(c, id, persistentId, startupId, fence, now, now + ttlMs, metadata);
-                    c.commit();
+                    tx.commit();
                     return OwnershipClaimResult.claimed(
                             persistentId, startupId, fence, now, now + ttlMs, previous);
                 } catch (SQLException e) {
-                    rollbackQuietly(c);
                     if (isDuplicate(e)) {
                         lastDuplicate = e;
                         continue;
                     }
                     throw e;
-                } finally {
-                    try { c.setAutoCommit(originalAutoCommit); }
-                    catch (SQLException ignored) {}
                 }
             } catch (SQLException e) {
                 throw new BackendException("failed to claim server ownership", e);
@@ -141,7 +137,7 @@ public final class SqlServerOwnershipAdapter implements ServerOwnershipAdapter {
             long ttlMs) throws BackendException {
         try (Connection c = ds.getConnection()) {
             long now = dbNowEpochMs(c);
-            String sql = "UPDATE " + q(id.name()) + " SET "
+            String sql = "UPDATE " + q(id.physicalName()) + " SET "
                     + q("lease_expires_at_ms") + " = ?, "
                     + q("last_renewed_at_ms") + " = ?, "
                     + q("closed_at_ms") + " = 0, "
@@ -158,6 +154,7 @@ public final class SqlServerOwnershipAdapter implements ServerOwnershipAdapter {
                 bindUuid(ps, 4, startupId);
                 bindUuid(ps, 5, fence);
                 ps.setLong(6, now);
+                WriteGuard.verify();
                 int rows = ps.executeUpdate();
                 if (rows == 1) {
                     return OwnershipRenewResult.renewed(
@@ -179,7 +176,7 @@ public final class SqlServerOwnershipAdapter implements ServerOwnershipAdapter {
             @NotNull String reason) throws BackendException {
         try (Connection c = ds.getConnection()) {
             long now = dbNowEpochMs(c);
-            String sql = "UPDATE " + q(id.name()) + " SET "
+            String sql = "UPDATE " + q(id.physicalName()) + " SET "
                     + q("closed_at_ms") + " = ?, "
                     + q("close_reason") + " = ? "
                     + "WHERE " + q("persistent_id") + " = ? "
@@ -192,6 +189,7 @@ public final class SqlServerOwnershipAdapter implements ServerOwnershipAdapter {
                 bindUuid(ps, 3, persistentId);
                 bindUuid(ps, 4, startupId);
                 bindUuid(ps, 5, fence);
+                WriteGuard.verify();
                 return ps.executeUpdate() == 1;
             }
         } catch (SQLException e) {
@@ -228,7 +226,7 @@ public final class SqlServerOwnershipAdapter implements ServerOwnershipAdapter {
             @NotNull StoreId id,
             @NotNull UUID persistentId,
             boolean forUpdate) throws SQLException {
-        String sql = "SELECT * FROM " + q(id.name())
+        String sql = "SELECT * FROM " + q(id.physicalName())
                 + " WHERE " + q("persistent_id") + " = ?"
                 + (forUpdate && !"sqlite".equals(dialect.name()) ? " FOR UPDATE" : "");
         try (PreparedStatement ps = c.prepareStatement(sql)) {
@@ -249,7 +247,7 @@ public final class SqlServerOwnershipAdapter implements ServerOwnershipAdapter {
             long now,
             long leaseExpiresAt,
             @NotNull ServerOwnershipMetadata metadata) throws SQLException {
-        String sql = "INSERT INTO " + q(id.name()) + " ("
+        String sql = "INSERT INTO " + q(id.physicalName()) + " ("
                 + q("persistent_id") + ", "
                 + q("owner_startup_id") + ", "
                 + q("fence") + ", "
@@ -264,6 +262,7 @@ public final class SqlServerOwnershipAdapter implements ServerOwnershipAdapter {
                 + ") VALUES (?, ?, ?, ?, ?, 0, NULL, ?, ?, ?, ?)";
         try (PreparedStatement ps = c.prepareStatement(sql)) {
             bindOwnerFields(ps, persistentId, startupId, fence, leaseExpiresAt, now, metadata);
+            WriteGuard.verify();
             ps.executeUpdate();
         }
     }
@@ -277,7 +276,7 @@ public final class SqlServerOwnershipAdapter implements ServerOwnershipAdapter {
             long now,
             long leaseExpiresAt,
             @NotNull ServerOwnershipMetadata metadata) throws SQLException {
-        String sql = "UPDATE " + q(id.name()) + " SET "
+        String sql = "UPDATE " + q(id.physicalName()) + " SET "
                 + q("owner_startup_id") + " = ?, "
                 + q("fence") + " = ?, "
                 + q("lease_expires_at_ms") + " = ?, "
@@ -299,6 +298,7 @@ public final class SqlServerOwnershipAdapter implements ServerOwnershipAdapter {
             ps.setString(7, metadata.grimVersion());
             ps.setString(8, metadata.serverVersionString());
             bindUuid(ps, 9, persistentId);
+            WriteGuard.verify();
             ps.executeUpdate();
         }
     }
@@ -357,10 +357,6 @@ public final class SqlServerOwnershipAdapter implements ServerOwnershipAdapter {
         return dialect.quoteIdentifier(identifier);
     }
 
-    private static void rollbackQuietly(@NotNull Connection c) {
-        try { c.rollback(); }
-        catch (SQLException ignored) {}
-    }
 
     private boolean isDuplicate(@NotNull SQLException e) {
         String state = e.getSQLState();

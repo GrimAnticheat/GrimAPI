@@ -9,6 +9,7 @@ import org.bson.Document;
 import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Method;
+import java.nio.charset.StandardCharsets;
 import java.util.Base64;
 import java.util.UUID;
 
@@ -22,7 +23,9 @@ class MongoViolationsV6ToV7MigrationTest {
         ViolationRecord record = decode(row("offset=-3.8588E-6 .097995 §85", 0));
 
         assertEquals(VerboseFormat.TEXT, record.verboseFormat());
-        assertEquals("offset=-3.8588E-6 .097995 §85", record.verbose());
+        assertArrayEquals(
+            "offset=-3.8588E-6 .097995 §85".getBytes(StandardCharsets.UTF_8),
+            record.verboseData());
     }
 
     @Test

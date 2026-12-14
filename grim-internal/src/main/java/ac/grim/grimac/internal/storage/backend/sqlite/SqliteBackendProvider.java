@@ -5,6 +5,7 @@ import ac.grim.grimac.api.storage.backend.BackendConfig;
 import ac.grim.grimac.api.storage.backend.BackendConfigSource;
 import ac.grim.grimac.api.storage.backend.BackendProvider;
 import ac.grim.grimac.api.storage.config.TableNames;
+import ac.grim.grimac.internal.storage.backend.sqlite.v2.SqliteBackend;
 import org.jetbrains.annotations.ApiStatus;
 import org.jetbrains.annotations.NotNull;
 

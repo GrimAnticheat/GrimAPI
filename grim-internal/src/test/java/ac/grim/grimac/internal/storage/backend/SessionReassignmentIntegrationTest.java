@@ -1,7 +1,7 @@
 package ac.grim.grimac.internal.storage.backend;
 
 import ac.grim.grimac.api.storage.backend.KindAdapter;
-import ac.grim.grimac.api.storage.category.Categories;
+import ac.grim.grimac.api.storage.category.BuiltinStores;
 import ac.grim.grimac.api.storage.event.SessionEvent;
 import ac.grim.grimac.api.storage.kind.Entity;
 import ac.grim.grimac.api.storage.kind.ops.EntityOps;
@@ -86,7 +86,7 @@ class SessionReassignmentIntegrationTest {
             UUID session = UUID.randomUUID();
             UUID oldStartup = UUID.randomUUID();
             UUID nextStartup = UUID.randomUUID();
-            adapter.writeHandler(store, kind, Categories.SESSION).onEvent(new SessionEvent()
+            adapter.writeHandler(store, kind, BuiltinStores.SESSIONS).onEvent(new SessionEvent()
                     .sessionId(session).playerUuid(UUID.randomUUID()).startupId(oldStartup)
                     .startedEpochMs(100).lastActivityEpochMs(200).clientVersion(765), 0, true);
             AtomicBoolean transferred = new AtomicBoolean();
@@ -97,7 +97,7 @@ class SessionReassignmentIntegrationTest {
                     Object result = call.callRealMethod();
                     if (transferred.compareAndSet(false, true)) {
                         assertEquals(1L, (long) adapter.execute(store, kind, new EntityOps.ReassignSessionOp(
-                                Categories.SESSION, session, Set.of(oldStartup), nextStartup)));
+                                BuiltinStores.SESSIONS, session, Set.of(oldStartup), nextStartup)));
                     }
                     return result;
                 };
@@ -107,7 +107,7 @@ class SessionReassignmentIntegrationTest {
             });
             var sweeper = new RedisEntityAdapter(racingPool, prefix, LOG);
             assertEquals(0L, (long) sweeper.execute(store, kind, new EntityOps.SetIfSentinelOp(
-                    Categories.SESSION, "by_startup_open", oldStartup, "closed_at", 0L, null, "last_activity")));
+                    BuiltinStores.SESSIONS, "by_startup_open", oldStartup, "closed_at", 0L, null, "last_activity")));
             assertTrue(transferred.get());
             SessionRecord row = read(adapter, store, kind, session);
             assertEquals(nextStartup, row.startupId());
@@ -119,7 +119,7 @@ class SessionReassignmentIntegrationTest {
         StoreId store = StoreId.grim("sessions");
         var kind = V2BuiltinKinds.sessions();
         adapter.ensureStore(store, kind);
-        var writer = adapter.writeHandler(store, kind, Categories.SESSION);
+        var writer = adapter.writeHandler(store, kind, BuiltinStores.SESSIONS);
         UUID session = UUID.randomUUID();
         UUID player = UUID.randomUUID();
         UUID oldStartup = UUID.randomUUID();
@@ -127,12 +127,12 @@ class SessionReassignmentIntegrationTest {
         SessionEvent event = new SessionEvent().sessionId(session).playerUuid(player).startupId(oldStartup)
                 .startedEpochMs(100L).lastActivityEpochMs(200L).clientBrand("fabric").clientVersion(765);
         writer.onEvent(event, 0, true);
-        var oldSweep = new EntityOps.SetIfSentinelOp(Categories.SESSION, "by_startup_open", oldStartup,
+        var oldSweep = new EntityOps.SetIfSentinelOp(BuiltinStores.SESSIONS, "by_startup_open", oldStartup,
                 "closed_at", 0L, null, "last_activity");
         assertEquals(1L, (long) adapter.execute(store, kind, oldSweep));
         assertTrue(read(adapter, store, kind, session).isClosed());
 
-        var resume = new EntityOps.ReassignSessionOp(Categories.SESSION, session, Set.of(oldStartup), newStartup);
+        var resume = new EntityOps.ReassignSessionOp(BuiltinStores.SESSIONS, session, Set.of(oldStartup), newStartup);
         assertEquals(1L, (long) adapter.execute(store, kind, resume));
         SessionRecord restored = read(adapter, store, kind, session);
         assertEquals(session, restored.sessionId());
@@ -143,9 +143,9 @@ class SessionReassignmentIntegrationTest {
         assertFalse(restored.isClosed());
         assertEquals(0L, (long) adapter.execute(store, kind, oldSweep), "stale cleanup must not close the moved session");
         Page<SessionRecord> oldIndex = adapter.execute(store, kind,
-                new EntityOps.FindByIndexOp<>(Categories.SESSION, "by_startup_open", oldStartup, null, 10));
+                new EntityOps.FindByIndexOp<>(BuiltinStores.SESSIONS, "by_startup_open", oldStartup, null, 10));
         Page<SessionRecord> newIndex = adapter.execute(store, kind,
-                new EntityOps.FindByIndexOp<>(Categories.SESSION, "by_startup_open", newStartup, null, 10));
+                new EntityOps.FindByIndexOp<>(BuiltinStores.SESSIONS, "by_startup_open", newStartup, null, 10));
         assertTrue(oldIndex.items().isEmpty());
         assertEquals(1, newIndex.items().size());
 
@@ -159,12 +159,12 @@ class SessionReassignmentIntegrationTest {
         writer.onEvent(event, 3, true);
         assertEquals(300L, read(adapter, store, kind, session).closedAtEpochMs(), "heartbeats must preserve closure");
         assertEquals(0L, (long) adapter.execute(store, kind,
-                new EntityOps.ReassignSessionOp(Categories.SESSION, session, Set.of(UUID.randomUUID()), UUID.randomUUID())));
+                new EntityOps.ReassignSessionOp(BuiltinStores.SESSIONS, session, Set.of(UUID.randomUUID()), UUID.randomUUID())));
         assertEquals(newStartup, read(adapter, store, kind, session).startupId());
     }
 
     private static SessionRecord read(KindAdapter<Entity<?, ?, ?>> adapter, StoreId store, Entity<?, ?, ?> kind, UUID id) throws Exception {
-        Optional<SessionRecord> row = adapter.execute(store, kind, new EntityOps.GetByIdOp<>(Categories.SESSION, id));
+        Optional<SessionRecord> row = adapter.execute(store, kind, new EntityOps.GetByIdOp<>(BuiltinStores.SESSIONS, id));
         return row.orElseThrow();
     }
 

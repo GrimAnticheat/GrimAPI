@@ -8,6 +8,7 @@ import ac.grim.grimac.api.storage.instance.ServerOwnershipMetadata;
 import ac.grim.grimac.api.storage.instance.ServerOwnershipSnapshot;
 import ac.grim.grimac.api.storage.registry.StoreId;
 import ac.grim.grimac.internal.storage.codec.bson.BsonBinaries;
+import ac.grim.grimac.internal.storage.core.WriteGuard;
 import com.mongodb.MongoCommandException;
 import com.mongodb.MongoWriteException;
 import com.mongodb.client.MongoCollection;
@@ -48,14 +49,16 @@ public final class MongoServerOwnershipAdapter implements ServerOwnershipAdapter
     public void ensureStore(@NotNull StoreId id) throws BackendException {
         try {
             try {
-                db.createCollection(id.name());
+                WriteGuard.verify();
+                db.createCollection(id.physicalName());
             } catch (MongoCommandException e) {
                 if (e.getErrorCode() != NAMESPACE_EXISTS) throw e;
             }
+            WriteGuard.verify();
             collection(id).createIndex(new Document("lease_expires_at_ms", 1),
                     new IndexOptions().name("by_lease_expires"));
         } catch (RuntimeException e) {
-            throw new BackendException("failed to ensure server ownership collection " + id.name(), e);
+            throw new BackendException("failed to ensure server ownership collection " + id.physicalName(), e);
         }
     }
 
@@ -103,6 +106,7 @@ public final class MongoServerOwnershipAdapter implements ServerOwnershipAdapter
                         Updates.set("hostname", metadata.hostname()),
                         Updates.set("grim_version", metadata.grimVersion()),
                         Updates.set("server_version", metadata.serverVersionString()));
+                WriteGuard.verify();
                 Document before = collection(id).findOneAndUpdate(
                         claimableFilter,
                         update,
@@ -116,6 +120,7 @@ public final class MongoServerOwnershipAdapter implements ServerOwnershipAdapter
                 }
                 if (previous == null) {
                     try {
+                        WriteGuard.verify();
                         collection(id).insertOne(ownershipDocument(
                                 persistentId, startupId, fence, now, now + ttlMs, metadata));
                         return OwnershipClaimResult.claimed(
@@ -156,6 +161,7 @@ public final class MongoServerOwnershipAdapter implements ServerOwnershipAdapter
                     Updates.set("last_renewed_at_ms", now),
                     Updates.set("closed_at_ms", ServerOwnershipSnapshot.OPEN),
                     Updates.unset("close_reason"));
+            WriteGuard.verify();
             long matched = collection(id).updateOne(filter, update).getMatchedCount();
             if (matched == 1) {
                 return OwnershipRenewResult.renewed(persistentId, startupId, fence, now, now + ttlMs);
@@ -183,6 +189,7 @@ public final class MongoServerOwnershipAdapter implements ServerOwnershipAdapter
             Bson update = Updates.combine(
                     Updates.set("closed_at_ms", now),
                     Updates.set("close_reason", reason));
+            WriteGuard.verify();
             return collection(id).updateOne(filter, update).getMatchedCount() == 1;
         } catch (RuntimeException e) {
             throw new BackendException("failed to close Mongo server ownership", e);
@@ -204,7 +211,7 @@ public final class MongoServerOwnershipAdapter implements ServerOwnershipAdapter
     }
 
     private @NotNull MongoCollection<Document> collection(@NotNull StoreId id) {
-        return db.getCollection(id.name());
+        return db.getCollection(id.physicalName());
     }
 
     private static @NotNull Document ownershipDocument(

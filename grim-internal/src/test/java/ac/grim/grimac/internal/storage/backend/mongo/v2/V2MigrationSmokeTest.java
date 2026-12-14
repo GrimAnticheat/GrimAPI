@@ -3,7 +3,7 @@ package ac.grim.grimac.internal.storage.backend.mongo.v2;
 import ac.grim.grimac.api.storage.backend.BackendConfig;
 import ac.grim.grimac.api.storage.backend.BackendContext;
 import ac.grim.grimac.api.storage.backend.BackendException;
-import ac.grim.grimac.api.storage.category.Categories;
+import ac.grim.grimac.api.storage.category.BuiltinStores;
 import ac.grim.grimac.api.storage.config.TableNames;
 import ac.grim.grimac.api.storage.kind.DataKind;
 import ac.grim.grimac.api.storage.kind.Entity;
@@ -17,6 +17,8 @@ import ac.grim.grimac.api.storage.registry.MigrationContext;
 import ac.grim.grimac.api.storage.registry.StoreId;
 import ac.grim.grimac.internal.storage.backend.mongo.MongoBackendConfig;
 import ac.grim.grimac.internal.storage.category.V2BuiltinKinds;
+import com.mongodb.ConnectionString;
+import com.mongodb.ServerAddress;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
 import com.mongodb.client.MongoDatabase;
@@ -43,7 +45,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  *
  * <p>Verifies:
  * <ol>
- *   <li>{@link MongoBackendV2#init} brings the backend up against a
+ *   <li>{@link MongoBackend#init} brings the backend up against a
  *       collection set populated by the legacy {@code MongoBackend}.</li>
  *   <li>The v6→v7 migrations from each adapter's
  *       {@link Migration#apply} actually run end-to-end against the
@@ -73,21 +75,23 @@ class V2MigrationSmokeTest {
         String dbName = System.getProperty("GRIM_V2_SMOKE_DB", System.getenv("GRIM_V2_SMOKE_DB"));
         Assumptions.assumeTrue(dbName != null && !dbName.isEmpty(),
             "set GRIM_V2_SMOKE_DB to the populated test database (e.g. grim_storage_test_19_4)");
-        assumeReachable("localhost", 27017);
+        String uri = System.getProperty("grim.test.mongo.uri", MONGO_CS);
+        ServerAddress address = new ServerAddress(new ConnectionString(uri).getHosts().get(0));
+        assumeReachable(address.getHost(), address.getPort());
 
         Logger logger = Logger.getLogger("V2MigrationSmokeTest");
 
         // ---- Construct + init the v2 backend against the fixture ----
         MongoBackendConfig cfg = new MongoBackendConfig(
-            MONGO_CS, dbName, 64, TableNames.DEFAULTS);
-        MongoBackendV2 backend = new MongoBackendV2(cfg);
+            uri, dbName, 64, TableNames.DEFAULTS);
+        MongoBackend backend = new MongoBackend(cfg);
         backend.init(new BackendContext() {
             @Override public Logger logger() { return logger; }
             @Override public Path dataDirectory() { return Path.of("/tmp"); }
             @Override public BackendConfig config() { return cfg; }
         });
 
-        try (MongoClient probeClient = MongoClients.create(MONGO_CS)) {
+        try (MongoClient probeClient = MongoClients.create(uri)) {
             MongoDatabase db = probeClient.getDatabase(dbName);
             long preSessionCount = db.getCollection("grim_sessions").countDocuments();
             long preViolationCount = db.getCollection("grim_violations").countDocuments();
@@ -105,14 +109,12 @@ class V2MigrationSmokeTest {
             // legacy MongoBackend uses table-prefixed names (grim_*), so
             // for migrating LEGACY data we point at those. The v2 adapter
             // operates on whatever physical name we pass. server_instances
-            // and server_startups don't have legacy data so they use their
-            // v2-native names.
+            // doesn't have legacy data so it uses the v2-native name.
             runMigrationsFor(backend, mctx, StoreId.grim("grim_violations"), V2BuiltinKinds.violations(), logger, failures);
             runMigrationsFor(backend, mctx, StoreId.grim("grim_sessions"),   V2BuiltinKinds.sessions(),   logger, failures);
             runMigrationsFor(backend, mctx, StoreId.grim("grim_players"),    V2BuiltinKinds.players(),    logger, failures);
             runMigrationsFor(backend, mctx, StoreId.grim("grim_checks"),     V2BuiltinKinds.checks(),     logger, failures);
             runMigrationsFor(backend, mctx, StoreId.grim("server_instances"), V2BuiltinKinds.instances(), logger, failures);
-            runMigrationsFor(backend, mctx, StoreId.grim("server_startups"), V2BuiltinKinds.serverStartups(), logger, failures);
 
             // ---- Verify v2 reads work against the migrated fixture ----
             // Each verify* step is independent — collect findings
@@ -143,7 +145,7 @@ class V2MigrationSmokeTest {
     }
 
     @SuppressWarnings({"unchecked", "rawtypes"})
-    private static void runMigrationsFor(MongoBackendV2 backend, MongoMigrationContext ctx,
+    private static void runMigrationsFor(MongoBackend backend, MongoMigrationContext ctx,
                                          StoreId id, DataKind kind, Logger logger,
                                          List<String> failures) {
         var adapterOpt = backend.adapterFor(kind);
@@ -198,7 +200,7 @@ class V2MigrationSmokeTest {
     }
 
     @SuppressWarnings({"unchecked", "rawtypes"})
-    private static void verifySessionsReadable(MongoBackendV2 backend, MongoDatabase db, Logger logger) throws Exception {
+    private static void verifySessionsReadable(MongoBackend backend, MongoDatabase db, Logger logger) throws Exception {
         Entity sessionsKind = V2BuiltinKinds.sessions();
         var adapter = backend.adapterFor(sessionsKind).orElseThrow();
         int read = 0, closed = 0, open = 0;
@@ -208,7 +210,7 @@ class V2MigrationSmokeTest {
             // exercise codec.decode on a legacy-shaped session.
             UUID sessionId = extractUuid(idVal);
             EntityOps.GetByIdOp<UUID, SessionRecord> op = new EntityOps.GetByIdOp<>(
-                Categories.SESSION, sessionId);
+                BuiltinStores.SESSIONS, sessionId);
             Optional<SessionRecord> got = (Optional<SessionRecord>) adapter.execute(
                 StoreId.grim("grim_sessions"), sessionsKind, op);
             assertTrue(got.isPresent(), "v2 must decode legacy session " + sessionId);
@@ -222,14 +224,14 @@ class V2MigrationSmokeTest {
     }
 
     @SuppressWarnings({"unchecked", "rawtypes"})
-    private static void verifyPlayersReadable(MongoBackendV2 backend, MongoDatabase db, Logger logger) throws Exception {
+    private static void verifyPlayersReadable(MongoBackend backend, MongoDatabase db, Logger logger) throws Exception {
         Entity playersKind = V2BuiltinKinds.players();
         var adapter = backend.adapterFor(playersKind).orElseThrow();
         int read = 0;
         for (org.bson.Document raw : db.getCollection("grim_players").find()) {
             UUID uuid = extractUuid(raw.get("_id"));
             EntityOps.GetByIdOp<UUID, PlayerIdentity> op = new EntityOps.GetByIdOp<>(
-                Categories.PLAYER_IDENTITY, uuid);
+                BuiltinStores.PLAYER_IDENTITIES, uuid);
             Optional<PlayerIdentity> got = (Optional<PlayerIdentity>) adapter.execute(
                 StoreId.grim("grim_players"), playersKind, op);
             assertTrue(got.isPresent(), "v2 must decode legacy player " + uuid);
@@ -241,7 +243,7 @@ class V2MigrationSmokeTest {
     }
 
     @SuppressWarnings({"unchecked", "rawtypes"})
-    private static void verifyChecksReadable(MongoBackendV2 backend, MongoDatabase db, Logger logger) throws Exception {
+    private static void verifyChecksReadable(MongoBackend backend, MongoDatabase db, Logger logger) throws Exception {
         Entity checksKind = V2BuiltinKinds.checks();
         var adapter = backend.adapterFor(checksKind).orElseThrow();
         int read = 0;
@@ -251,7 +253,7 @@ class V2MigrationSmokeTest {
             // adapter only consults the Category's identity for routing
             // it doesn't do here, so any Category placeholder works.
             EntityOps.GetByIdOp op = new EntityOps.GetByIdOp(
-                Categories.SESSION, stableKey);
+                BuiltinStores.SESSIONS, stableKey);
             Optional got = (Optional) adapter.execute(
                 StoreId.grim("grim_checks"), checksKind, op);
             assertTrue(got.isPresent(), "v2 must decode legacy check " + stableKey);

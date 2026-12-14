@@ -3,15 +3,13 @@ package ac.grim.grimac.internal.storage.checks;
 import ac.grim.grimac.api.storage.DataStore;
 import ac.grim.grimac.api.storage.DataStoreMetrics;
 import ac.grim.grimac.api.storage.DeletionReport;
-import ac.grim.grimac.api.storage.category.Categories;
+import ac.grim.grimac.api.storage.category.BuiltinStores;
 import ac.grim.grimac.api.storage.category.Category;
 import ac.grim.grimac.api.storage.check.CheckCatalogRow;
 import ac.grim.grimac.api.storage.kind.Operation;
 import ac.grim.grimac.api.storage.kind.ops.EntityOps;
 import ac.grim.grimac.api.storage.model.CheckCatalogRecord;
-import ac.grim.grimac.api.storage.query.DeleteCriteria;
-import ac.grim.grimac.api.storage.query.Page;
-import ac.grim.grimac.api.storage.query.Query;
+import ac.grim.grimac.api.storage.registry.StoreRegistry;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
@@ -19,11 +17,14 @@ import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.CompletionException;
 import java.util.function.Consumer;
 import java.util.logging.Logger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 
 class DataStoreCheckCatalogPersistenceTest {
 
@@ -83,7 +84,25 @@ class DataStoreCheckCatalogPersistenceTest {
         assertEquals(1L, record.introducedAt());
     }
 
+    @Test
+    void firstInternReturnsBeforeStorageButRepairObservesFailure() throws Exception {
+        CapturingDataStore store = new CapturingDataStore();
+        store.result = new CompletableFuture<>();
+        CheckRegistry checks = new CheckRegistry(new DataStoreCheckCatalogPersistence(
+                List.of(), store, Logger.getAnonymousLogger()));
+        checks.reload();
+        try {
+            assertEquals(1, CompletableFuture.supplyAsync(() -> checks.intern("first", "First", "test", "1"))
+                    .get(5, TimeUnit.SECONDS));
+            assertFalse(checks.pendingWrites().isDone());
+        } finally {
+            store.result.completeExceptionally(new IllegalStateException("write failed"));
+        }
+        assertThrows(CompletionException.class, () -> checks.pendingWrites().join());
+    }
+
     private static final class CapturingDataStore implements DataStore {
+        CompletableFuture<Void> result = CompletableFuture.completedFuture(null);
         final List<CheckCatalogRecord> records = new ArrayList<>();
 
         @Override
@@ -92,25 +111,15 @@ class DataStoreCheckCatalogPersistenceTest {
         }
 
         @Override
-        public <R> CompletionStage<Page<R>> query(Category<?> cat, Query<R> query) {
-            return CompletableFuture.completedFuture(Page.empty());
-        }
-
-        @Override
         @SuppressWarnings("unchecked")
         public <R> CompletionStage<R> execute(Operation<R> op) {
             if (op instanceof EntityOps.UpsertOp<?> upsert
-                    && upsert.category() == Categories.CHECK_CATALOG
+                    && upsert.category() == BuiltinStores.CHECK_CATALOG
                     && upsert.record() instanceof CheckCatalogRecord record) {
                 records.add(record);
-                return CompletableFuture.completedFuture(null);
+                return (CompletionStage<R>) result;
             }
             return CompletableFuture.failedFuture(new UnsupportedOperationException());
-        }
-
-        @Override
-        public <E> CompletionStage<Void> delete(Category<E> cat, DeleteCriteria criteria) {
-            return CompletableFuture.completedFuture(null);
         }
 
         @Override
@@ -119,18 +128,8 @@ class DataStoreCheckCatalogPersistenceTest {
         }
 
         @Override
-        public CompletionStage<Long> countViolationsInSession(UUID sessionId) {
-            return CompletableFuture.completedFuture(0L);
-        }
-
-        @Override
-        public CompletionStage<Long> countUniqueChecksInSession(UUID sessionId) {
-            return CompletableFuture.completedFuture(0L);
-        }
-
-        @Override
-        public CompletionStage<Long> countSessionsByPlayer(UUID player) {
-            return CompletableFuture.completedFuture(0L);
+        public StoreRegistry registry() {
+            throw new UnsupportedOperationException();
         }
 
         @Override

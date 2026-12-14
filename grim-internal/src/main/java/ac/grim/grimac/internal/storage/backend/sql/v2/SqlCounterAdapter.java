@@ -1,5 +1,6 @@
 package ac.grim.grimac.internal.storage.backend.sql.v2;
 
+import ac.grim.grimac.internal.storage.core.WriteGuard;
 import ac.grim.grimac.api.storage.backend.BackendException;
 import ac.grim.grimac.api.storage.backend.KindAdapter;
 import ac.grim.grimac.api.storage.backend.StorageEventHandler;
@@ -12,10 +13,12 @@ import ac.grim.grimac.api.storage.kind.ops.CounterOps;
 import ac.grim.grimac.api.storage.registry.Migration;
 import ac.grim.grimac.api.storage.registry.StoreId;
 import ac.grim.grimac.internal.storage.backend.sql.v2.dialect.SqlDialect;
+import ac.grim.grimac.internal.storage.util.UuidCodec;
 import org.jetbrains.annotations.ApiStatus;
 import org.jetbrains.annotations.NotNull;
 
 import javax.sql.DataSource;
+import java.nio.ByteBuffer;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -46,6 +49,10 @@ import org.jetbrains.annotations.Nullable;
 @ApiStatus.Internal
 public final class SqlCounterAdapter implements KindAdapter<Counter<?>> {
 
+    // A full binary primary key fits even the 767-byte InnoDB COMPACT row-format limit.
+    // A BLOB prefix index would silently alias keys that differ past the prefix.
+    private static final int MYSQL_BINARY_KEY_LIMIT = 767;
+
     private final @NotNull DataSource ds;
     private final @NotNull SqlDialect dialect;
     private final @NotNull Logger logger;
@@ -70,12 +77,13 @@ public final class SqlCounterAdapter implements KindAdapter<Counter<?>> {
 
     @Override
     public void ensureStore(@NotNull StoreId id, @NotNull Counter<?> kind) throws BackendException {
-        String table = dialect.quoteIdentifier(id.name());
+        String table = dialect.quoteIdentifier(id.physicalName());
         String keyCol = keyColumnType(kind.keyType());
         String ddl = "CREATE TABLE IF NOT EXISTS " + table + " ("
             + "id " + keyCol + " PRIMARY KEY, "
             + "value BIGINT NOT NULL DEFAULT 0)";
         try (Connection c = ds.getConnection(); Statement s = c.createStatement()) {
+            WriteGuard.verify();
             s.executeUpdate(ddl);
         } catch (SQLException e) {
             throw new BackendException("failed to ensure counter table " + id, e);
@@ -85,7 +93,8 @@ public final class SqlCounterAdapter implements KindAdapter<Counter<?>> {
     @Override
     public void dropStore(@NotNull StoreId id, @NotNull Counter<?> kind) throws BackendException {
         try (Connection c = ds.getConnection(); Statement s = c.createStatement()) {
-            s.executeUpdate("DROP TABLE IF EXISTS " + dialect.quoteIdentifier(id.name()));
+            WriteGuard.verify();
+            s.executeUpdate("DROP TABLE IF EXISTS " + dialect.quoteIdentifier(id.physicalName()));
         } catch (SQLException e) {
             throw new BackendException("failed to drop counter table " + id, e);
         }
@@ -94,7 +103,7 @@ public final class SqlCounterAdapter implements KindAdapter<Counter<?>> {
     @Override
     public <E> @NotNull StorageEventHandler<E> writeHandler(
             @NotNull StoreId id, @NotNull Counter<?> kind, @NotNull Category<E> category) {
-        String table = dialect.quoteIdentifier(id.name());
+        String table = dialect.quoteIdentifier(id.physicalName());
         return counterStrategy.writeHandler(this, table);
     }
 
@@ -104,7 +113,7 @@ public final class SqlCounterAdapter implements KindAdapter<Counter<?>> {
                          @NotNull Operation<R> op) throws BackendException {
         try {
             if (op instanceof CounterOps.GetOp g)         return (R) Long.valueOf(get(id, g));
-            if (op instanceof CounterOps.GetManyOp g)     return (R) getMany(id, g);
+            if (op instanceof CounterOps.GetManyOp g)     return (R) getMany(id, kind.keyType(), g);
             if (op instanceof CounterOps.IncrementByOp i) return (R) Long.valueOf(incrementBy(id, i));
             if (op instanceof CounterOps.SetIfHigherOp s) return (R) Long.valueOf(setIfHigher(id, s));
             throw new UnsupportedOperationException(
@@ -134,6 +143,7 @@ public final class SqlCounterAdapter implements KindAdapter<Counter<?>> {
                  PreparedStatement ps = c.prepareStatement(upsertSql)) {
                 bindKey(ps, 1, ce.key);
                 ps.setLong(2, ce.delta);
+                WriteGuard.verify();
                 ps.executeUpdate();
             } catch (SQLException e) {
                 throw new BackendException("counter write failed", e);
@@ -154,17 +164,10 @@ public final class SqlCounterAdapter implements KindAdapter<Counter<?>> {
             if (ce.key == null) return;
             if (ce.delta == 0L) return;
             try (Connection c = ds.getConnection()) {
-                boolean prior = c.getAutoCommit();
-                c.setAutoCommit(false);
-                try {
+                try (SqlTransaction tx = new SqlTransaction(c)) {
                     legacyInsertCounter(c, table, ce.key, 0L);
                     legacyAddCounter(c, table, ce.key, ce.delta);
-                    c.commit();
-                } catch (Exception e) {
-                    try { c.rollback(); } catch (SQLException ignored) {}
-                    throw e;
-                } finally {
-                    c.setAutoCommit(prior);
+                    tx.commit();
                 }
             } catch (SQLException e) {
                 throw new BackendException("counter write failed", e);
@@ -299,7 +302,7 @@ public final class SqlCounterAdapter implements KindAdapter<Counter<?>> {
     // ============================== execute dispatch ==============================
 
     private long get(@NotNull StoreId id, @NotNull CounterOps.GetOp<?> op) throws SQLException {
-        String table = dialect.quoteIdentifier(id.name());
+        String table = dialect.quoteIdentifier(id.physicalName());
         try (Connection c = ds.getConnection();
              PreparedStatement ps = c.prepareStatement("SELECT value FROM " + table + " WHERE id = ?")) {
             bindKey(ps, 1, op.key());
@@ -309,13 +312,15 @@ public final class SqlCounterAdapter implements KindAdapter<Counter<?>> {
         }
     }
 
-    private <K> Map<K, Long> getMany(@NotNull StoreId id, @NotNull CounterOps.GetManyOp<K> op) throws SQLException {
+    private <K> Map<K, Long> getMany(@NotNull StoreId id, Class<?> keyType, @NotNull CounterOps.GetManyOp<K> op) throws SQLException {
         Collection<K> keys = op.keys();
         if (keys.isEmpty()) return Map.of();
         Map<K, Long> out = new LinkedHashMap<>(keys.size() * 4 / 3 + 1);
+        // JDBC returns fresh arrays. Associate by contents, then return the caller's original keys.
+        Map<ByteBuffer, Long> binaryValues = keyType == byte[].class ? new LinkedHashMap<>() : null;
         for (K k : keys) out.put(k, 0L);
 
-        String table = dialect.quoteIdentifier(id.name());
+        String table = dialect.quoteIdentifier(id.physicalName());
         String placeholders = String.join(", ", keys.stream().map(k -> "?").toList());
         String sql = "SELECT id, value FROM " + table + " WHERE id IN (" + placeholders + ")";
         try (Connection c = ds.getConnection();
@@ -325,21 +330,25 @@ public final class SqlCounterAdapter implements KindAdapter<Counter<?>> {
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
                     @SuppressWarnings("unchecked")
-                    K key = (K) extractKey(rs, "id", keys.iterator().next().getClass());
-                    if (key != null) out.put(key, rs.getLong("value"));
+                    K key = (K) extractKey(rs, "id", keyType);
+                    if (binaryValues != null) binaryValues.put(ByteBuffer.wrap((byte[]) key), rs.getLong("value"));
+                    else if (key != null) out.put(key, rs.getLong("value"));
                 }
             }
+        }
+        if (binaryValues != null) {
+            out.replaceAll((key, absent) -> binaryValues.getOrDefault(ByteBuffer.wrap((byte[]) key), absent));
         }
         return out;
     }
 
     private long incrementBy(@NotNull StoreId id, @NotNull CounterOps.IncrementByOp<?> op) throws SQLException {
-        String table = dialect.quoteIdentifier(id.name());
+        String table = dialect.quoteIdentifier(id.physicalName());
         return counterStrategy.incrementBy(this, table, op.key(), op.delta());
     }
 
     private long setIfHigher(@NotNull StoreId id, @NotNull CounterOps.SetIfHigherOp<?> op) throws SQLException {
-        String table = dialect.quoteIdentifier(id.name());
+        String table = dialect.quoteIdentifier(id.physicalName());
         return counterStrategy.setIfHigher(this, table, op.key(), op.value());
     }
 
@@ -349,6 +358,7 @@ public final class SqlCounterAdapter implements KindAdapter<Counter<?>> {
              PreparedStatement ps = c.prepareStatement(sql)) {
             bindKey(ps, 1, key);
             ps.setLong(2, delta);
+            WriteGuard.verify();
             try (ResultSet rs = ps.executeQuery()) {
                 return rs.next() ? rs.getLong("value") : delta;
             }
@@ -366,6 +376,7 @@ public final class SqlCounterAdapter implements KindAdapter<Counter<?>> {
              PreparedStatement ps = c.prepareStatement(sql)) {
             bindKey(ps, 1, key);
             ps.setLong(2, value);
+            WriteGuard.verify();
             try (ResultSet rs = ps.executeQuery()) {
                 return rs.next() ? rs.getLong("value") : value;
             }
@@ -380,65 +391,46 @@ public final class SqlCounterAdapter implements KindAdapter<Counter<?>> {
     private long upsertThenSelect(@NotNull String table, @NotNull String upsert,
                                   @NotNull Object key, long fallback) throws SQLException {
         try (Connection c = ds.getConnection()) {
-            boolean prior = c.getAutoCommit();
-            c.setAutoCommit(false);
-            try {
+            try (SqlTransaction tx = new SqlTransaction(c)) {
                 try (PreparedStatement ps = c.prepareStatement(upsert)) {
                     bindKey(ps, 1, key);
                     ps.setLong(2, fallback);
+                    WriteGuard.verify();
                     ps.executeUpdate();
                 }
                 try (PreparedStatement sel = c.prepareStatement(
                         "SELECT value FROM " + table + " WHERE id = ?")) {
                     bindKey(sel, 1, key);
                     try (ResultSet rs = sel.executeQuery()) {
-                        c.commit();
-                        return rs.next() ? rs.getLong("value") : fallback;
+                        long value = rs.next() ? rs.getLong("value") : fallback;
+                        tx.commit();
+                        return value;
                     }
                 }
-            } catch (Exception e) {
-                try { c.rollback(); } catch (SQLException ignored) {}
-                throw e;
-            } finally {
-                c.setAutoCommit(prior);
             }
         }
     }
 
     private long legacyIncrementBy(@NotNull String table, @NotNull Object key, long delta) throws SQLException {
         try (Connection c = ds.getConnection()) {
-            boolean prior = c.getAutoCommit();
-            c.setAutoCommit(false);
-            try {
+            try (SqlTransaction tx = new SqlTransaction(c)) {
                 legacyInsertCounter(c, table, key, 0L);
                 legacyAddCounter(c, table, key, delta);
                 long value = selectCounterValue(c, table, key, delta);
-                c.commit();
+                tx.commit();
                 return value;
-            } catch (Exception e) {
-                try { c.rollback(); } catch (SQLException ignored) {}
-                throw e;
-            } finally {
-                c.setAutoCommit(prior);
             }
         }
     }
 
     private long legacySetIfHigher(@NotNull String table, @NotNull Object key, long value) throws SQLException {
         try (Connection c = ds.getConnection()) {
-            boolean prior = c.getAutoCommit();
-            c.setAutoCommit(false);
-            try {
+            try (SqlTransaction tx = new SqlTransaction(c)) {
                 legacyInsertCounter(c, table, key, value);
                 legacyMaxCounter(c, table, key, value);
                 long current = selectCounterValue(c, table, key, value);
-                c.commit();
+                tx.commit();
                 return current;
-            } catch (Exception e) {
-                try { c.rollback(); } catch (SQLException ignored) {}
-                throw e;
-            } finally {
-                c.setAutoCommit(prior);
             }
         }
     }
@@ -452,6 +444,7 @@ public final class SqlCounterAdapter implements KindAdapter<Counter<?>> {
                 + " (" + dialect.quoteIdentifier("id") + ", " + dialect.quoteIdentifier("value") + ") VALUES (?, ?)")) {
             bindKey(ps, 1, key);
             ps.setLong(2, value);
+            WriteGuard.verify();
             ps.executeUpdate();
         }
     }
@@ -466,6 +459,7 @@ public final class SqlCounterAdapter implements KindAdapter<Counter<?>> {
                 + " SET " + value + " = " + value + " + ? WHERE " + dialect.quoteIdentifier("id") + " = ?")) {
             ps.setLong(1, delta);
             bindKey(ps, 2, key);
+            WriteGuard.verify();
             ps.executeUpdate();
         }
     }
@@ -480,6 +474,7 @@ public final class SqlCounterAdapter implements KindAdapter<Counter<?>> {
                 + " SET " + value + " = MAX(" + value + ", ?) WHERE " + dialect.quoteIdentifier("id") + " = ?")) {
             ps.setLong(1, incoming);
             bindKey(ps, 2, key);
+            WriteGuard.verify();
             ps.executeUpdate();
         }
     }
@@ -500,20 +495,42 @@ public final class SqlCounterAdapter implements KindAdapter<Counter<?>> {
 
     // ============================== key bind/extract ==============================
 
-    private static void bindKey(@NotNull PreparedStatement ps, int idx,
+    private void bindKey(@NotNull PreparedStatement ps, int idx,
                                 @NotNull Object key) throws SQLException {
-        if (key instanceof UUID u) { ps.setObject(idx, u); return; }
+        if (key instanceof UUID u) {
+            if ("postgres".equals(dialect.name())) ps.setObject(idx, u);
+            else ps.setBytes(idx, UuidCodec.toBytes(u));
+            return;
+        }
         if (key instanceof String s) { ps.setString(idx, s); return; }
         if (key instanceof Long l) { ps.setLong(idx, l); return; }
         if (key instanceof Integer i) { ps.setInt(idx, i); return; }
-        if (key instanceof byte[] b) { ps.setBytes(idx, b); return; }
+        if (key instanceof byte[] b) {
+            if ("mysql".equals(dialect.name()) && b.length > MYSQL_BINARY_KEY_LIMIT) {
+                throw new SQLException("MySQL binary counter keys cannot exceed " + MYSQL_BINARY_KEY_LIMIT + " bytes");
+            }
+            ps.setBytes(idx, b);
+            return;
+        }
         if (key instanceof Enum<?> e) { ps.setInt(idx, e.ordinal()); return; }
         throw new SQLException("unsupported counter key type: " + key.getClass().getName());
     }
 
-    private static @Nullable Object extractKey(@NotNull ResultSet rs, @NotNull String col,
+    private @Nullable Object extractKey(@NotNull ResultSet rs, @NotNull String col,
                                                @NotNull Class<?> keyType) throws SQLException {
-        if (keyType == UUID.class) return rs.getObject(col, UUID.class);
+        if (keyType == UUID.class) {
+            if ("postgres".equals(dialect.name())) return rs.getObject(col, UUID.class);
+            byte[] raw = rs.getBytes(col);
+            if (raw.length == 16) return UuidCodec.fromBytes(raw);
+            // SQLite accepted text UUIDs from the earlier JDBC setObject binding.
+            return UUID.fromString(rs.getString(col));
+        }
+        if (keyType.isEnum()) {
+            int ordinal = rs.getInt(col);
+            Object[] constants = keyType.getEnumConstants();
+            if (ordinal < 0 || ordinal >= constants.length) throw new SQLException("Invalid counter enum key " + ordinal);
+            return constants[ordinal];
+        }
         if (keyType == String.class) return rs.getString(col);
         if (keyType == Long.class || keyType == long.class) { long v = rs.getLong(col); return rs.wasNull() ? null : v; }
         if (keyType == Integer.class || keyType == int.class) { int v = rs.getInt(col); return rs.wasNull() ? null : v; }
@@ -526,7 +543,11 @@ public final class SqlCounterAdapter implements KindAdapter<Counter<?>> {
         if (keyType == String.class) return "VARCHAR(255)";
         if (keyType == Long.class || keyType == long.class) return "BIGINT";
         if (keyType == Integer.class || keyType == int.class) return "INTEGER";
-        if (keyType == byte[].class) return dialect.name().equals("postgres") ? "BYTEA" : "BLOB";
+        if (keyType == byte[].class) return switch (dialect.name()) {
+            case "postgres" -> "BYTEA";
+            case "mysql" -> "VARBINARY(" + MYSQL_BINARY_KEY_LIMIT + ")";
+            default -> "BLOB";
+        };
         if (keyType.isEnum()) return "INTEGER";
         throw new IllegalArgumentException("unsupported counter key type: " + keyType.getName());
     }

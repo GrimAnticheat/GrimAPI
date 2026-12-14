@@ -1,5 +1,6 @@
 package ac.grim.grimac.internal.storage.backend.sql.v2;
 
+import ac.grim.grimac.internal.storage.core.WriteGuard;
 import ac.grim.grimac.api.storage.backend.BackendException;
 import ac.grim.grimac.api.storage.backend.KindAdapter;
 import ac.grim.grimac.api.storage.backend.StorageEventHandler;
@@ -16,6 +17,7 @@ import org.jetbrains.annotations.ApiStatus;
 import org.jetbrains.annotations.NotNull;
 
 import javax.sql.DataSource;
+import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -67,7 +69,7 @@ public final class SqlKeyValueScopedAdapter implements KindAdapter<KeyValueScope
 
     @Override
     public void ensureStore(@NotNull StoreId id, @NotNull KeyValueScoped<?, ?> kind) throws BackendException {
-        String table = dialect.quoteIdentifier(id.name());
+        String table = dialect.quoteIdentifier(id.physicalName());
         String scope = dialect.quoteIdentifier("scope");
         String scopeKey = dialect.quoteIdentifier("scope_key");
         String key = dialect.quoteIdentifier("key");
@@ -81,6 +83,7 @@ public final class SqlKeyValueScopedAdapter implements KindAdapter<KeyValueScope
             + updatedAt + " BIGINT NOT NULL DEFAULT 0, "
             + "PRIMARY KEY (" + scope + ", " + scopeKey + ", " + key + "))";
         try (Connection c = ds.getConnection(); Statement s = c.createStatement()) {
+            WriteGuard.verify();
             s.executeUpdate(ddl);
         } catch (SQLException e) {
             throw new BackendException("failed to ensure KV table " + id, e);
@@ -90,7 +93,8 @@ public final class SqlKeyValueScopedAdapter implements KindAdapter<KeyValueScope
     @Override
     public void dropStore(@NotNull StoreId id, @NotNull KeyValueScoped<?, ?> kind) throws BackendException {
         try (Connection c = ds.getConnection(); Statement s = c.createStatement()) {
-            s.executeUpdate("DROP TABLE IF EXISTS " + dialect.quoteIdentifier(id.name()));
+            WriteGuard.verify();
+            s.executeUpdate("DROP TABLE IF EXISTS " + dialect.quoteIdentifier(id.physicalName()));
         } catch (SQLException e) {
             throw new BackendException("failed to drop KV table " + id, e);
         }
@@ -99,7 +103,7 @@ public final class SqlKeyValueScopedAdapter implements KindAdapter<KeyValueScope
     @Override
     public <E> @NotNull StorageEventHandler<E> writeHandler(
             @NotNull StoreId id, @NotNull KeyValueScoped<?, ?> kind, @NotNull Category<E> category) {
-        String table = dialect.quoteIdentifier(id.name());
+        String table = dialect.quoteIdentifier(id.physicalName());
         String upsertSql = dialect.kvUpsertSql(table);
         String deleteSql = "DELETE FROM " + table
             + " WHERE " + dialect.quoteIdentifier("scope") + " = ?"
@@ -116,8 +120,8 @@ public final class SqlKeyValueScopedAdapter implements KindAdapter<KeyValueScope
     public <R> R execute(@NotNull StoreId id, @NotNull KeyValueScoped<?, ?> kind,
                          @NotNull Operation<R> op) throws BackendException {
         try {
-            if (op instanceof KeyValueScopedOps.GetOp<?, ?> g)       return (R) get(id, g);
-            if (op instanceof KeyValueScopedOps.GetAllOp<?, ?> g)    return (R) getAll(id, g);
+            if (op instanceof KeyValueScopedOps.GetOp<?, ?> g)       return (R) get(id, kind, g);
+            if (op instanceof KeyValueScopedOps.GetAllOp<?, ?> g)    return (R) getAll(id, kind, g);
             if (op instanceof KeyValueScopedOps.PutOp<?, ?> p)       { put(id, p); return null; }
             if (op instanceof KeyValueScopedOps.PutAllOp<?, ?> p)    { putAll(id, p); return null; }
             if (op instanceof KeyValueScopedOps.RemoveOp<?> r)       { remove(id, r); return null; }
@@ -149,12 +153,14 @@ public final class SqlKeyValueScopedAdapter implements KindAdapter<KeyValueScope
         public void onEvent(E event, long sequence, boolean endOfBatch) throws BackendException {
             KeyValueEvent<?, ?> kve = (KeyValueEvent<?, ?>) event;
             if (kve.scope == null || kve.scopeKey == null || kve.key == null) return;
+            KeyValueScoped.validateKey(kve.key);
             try (Connection c = ds.getConnection()) {
                 if (kve.remove) {
                     try (PreparedStatement ps = c.prepareStatement(deleteSql)) {
                         ps.setString(1, String.valueOf(kve.scope));
                         ps.setString(2, String.valueOf(kve.scopeKey));
                         ps.setString(3, kve.key);
+                        WriteGuard.verify();
                         ps.executeUpdate();
                     }
                 } else {
@@ -167,6 +173,7 @@ public final class SqlKeyValueScopedAdapter implements KindAdapter<KeyValueScope
                         ps.setString(3, kve.key);
                         ps.setBytes(4, valueAsBytes(kve.value));
                         ps.setLong(5, kve.updatedEpochMs);
+                        WriteGuard.verify();
                         ps.executeUpdate();
                     }
                 }
@@ -191,12 +198,14 @@ public final class SqlKeyValueScopedAdapter implements KindAdapter<KeyValueScope
         public void onEvent(E event, long sequence, boolean endOfBatch) throws BackendException {
             KeyValueEvent<?, ?> kve = (KeyValueEvent<?, ?>) event;
             if (kve.scope == null || kve.scopeKey == null || kve.key == null) return;
+            KeyValueScoped.validateKey(kve.key);
             try (Connection c = ds.getConnection()) {
                 if (kve.remove) {
                     try (PreparedStatement ps = c.prepareStatement(deleteSql)) {
                         ps.setString(1, String.valueOf(kve.scope));
                         ps.setString(2, String.valueOf(kve.scopeKey));
                         ps.setString(3, kve.key);
+                        WriteGuard.verify();
                         ps.executeUpdate();
                     }
                     return;
@@ -204,17 +213,10 @@ public final class SqlKeyValueScopedAdapter implements KindAdapter<KeyValueScope
                 if (kve.value == null) {
                     throw new BackendException("KV PutOp value must be non-null; use remove flag for deletion");
                 }
-                boolean priorAutoCommit = c.getAutoCommit();
-                c.setAutoCommit(false);
-                try {
+                try (SqlTransaction tx = new SqlTransaction(c)) {
                     legacyKvUpsert(c, insertSql, updateSql, String.valueOf(kve.scope),
                         String.valueOf(kve.scopeKey), kve.key, valueAsBytes(kve.value), kve.updatedEpochMs);
-                    c.commit();
-                } catch (Exception e) {
-                    try { c.rollback(); } catch (SQLException ignored) {}
-                    throw e;
-                } finally {
-                    c.setAutoCommit(priorAutoCommit);
+                    tx.commit();
                 }
             } catch (SQLException e) {
                 throw new BackendException("kv write failed", e);
@@ -272,6 +274,7 @@ public final class SqlKeyValueScopedAdapter implements KindAdapter<KeyValueScope
             insert.setString(3, key);
             insert.setBytes(4, value);
             insert.setLong(5, updatedAt);
+            WriteGuard.verify();
             insert.executeUpdate();
         }
         try (PreparedStatement update = c.prepareStatement(updateSql)) {
@@ -280,14 +283,17 @@ public final class SqlKeyValueScopedAdapter implements KindAdapter<KeyValueScope
             update.setString(3, scope);
             update.setString(4, scopeKey);
             update.setString(5, key);
+            WriteGuard.verify();
             update.executeUpdate();
         }
     }
 
     // ============================== execute dispatch ==============================
 
-    private Optional<Object> get(@NotNull StoreId id, @NotNull KeyValueScopedOps.GetOp<?, ?> op) throws SQLException {
-        String table = dialect.quoteIdentifier(id.name());
+    private Optional<Object> get(@NotNull StoreId id, @NotNull KeyValueScoped<?, ?> kind,
+                                 @NotNull KeyValueScopedOps.GetOp<?, ?> op) throws SQLException {
+        KeyValueScoped.validateKey(op.key());
+        String table = dialect.quoteIdentifier(id.physicalName());
         try (Connection c = ds.getConnection();
              PreparedStatement ps = c.prepareStatement(
                  "SELECT " + dialect.quoteIdentifier("value") + " FROM " + table
@@ -299,15 +305,16 @@ public final class SqlKeyValueScopedAdapter implements KindAdapter<KeyValueScope
             ps.setString(3, op.key());
             try (ResultSet rs = ps.executeQuery()) {
                 if (!rs.next()) return Optional.empty();
-                byte[] v = rs.getBytes(1);
-                return v == null ? Optional.empty() : Optional.of(v);
+                byte[] v = rs.getBytes("value");
+                return v == null ? Optional.empty() : Optional.of(decodeValue(kind, v));
             }
         }
     }
 
     private @NotNull Map<String, Object> getAll(@NotNull StoreId id,
+                                                @NotNull KeyValueScoped<?, ?> kind,
                                                 @NotNull KeyValueScopedOps.GetAllOp<?, ?> op) throws SQLException {
-        String table = dialect.quoteIdentifier(id.name());
+        String table = dialect.quoteIdentifier(id.physicalName());
         Map<String, Object> out = new LinkedHashMap<>();
         try (Connection c = ds.getConnection();
              PreparedStatement ps = c.prepareStatement(
@@ -319,33 +326,34 @@ public final class SqlKeyValueScopedAdapter implements KindAdapter<KeyValueScope
             ps.setString(2, String.valueOf(op.scopeKey()));
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
-                    byte[] v = rs.getBytes(2);
-                    if (v != null) out.put(rs.getString(1), v);
+                    byte[] v = rs.getBytes("value");
+                    if (v != null) out.put(rs.getString("key"), decodeValue(kind, v));
                 }
             }
         }
         return out;
     }
 
+    private static @NotNull Object decodeValue(@NotNull KeyValueScoped<?, ?> kind, byte @NotNull [] raw) {
+        if (kind.valueType() == String.class) {
+            return new String(raw, StandardCharsets.UTF_8);
+        }
+        return raw;
+    }
+
     private void put(@NotNull StoreId id, @NotNull KeyValueScopedOps.PutOp<?, ?> op) throws SQLException, BackendException {
+        KeyValueScoped.validateKey(op.key());
         if (op.value() == null) {
             throw new IllegalArgumentException("KV PutOp value must be non-null; use RemoveOp for deletion");
         }
-        String table = dialect.quoteIdentifier(id.name());
+        String table = dialect.quoteIdentifier(id.physicalName());
         if (dialect.usesLegacySqliteUpsert()) {
             try (Connection c = ds.getConnection()) {
-                boolean prior = c.getAutoCommit();
-                c.setAutoCommit(false);
-                try {
+                try (SqlTransaction tx = new SqlTransaction(c)) {
                     legacyKvUpsert(c, legacyKvInsertSql(table), legacyKvUpdateSql(table),
                         String.valueOf(op.scope()), op.scopeKey(), op.key(),
                         valueAsBytes(op.value()), System.currentTimeMillis());
-                    c.commit();
-                } catch (Exception e) {
-                    try { c.rollback(); } catch (SQLException ignored) {}
-                    throw e;
-                } finally {
-                    c.setAutoCommit(prior);
+                    tx.commit();
                 }
             }
             return;
@@ -357,20 +365,21 @@ public final class SqlKeyValueScopedAdapter implements KindAdapter<KeyValueScope
             ps.setString(3, op.key());
             ps.setBytes(4, valueAsBytes(op.value()));
             ps.setLong(5, System.currentTimeMillis());
+            WriteGuard.verify();
             ps.executeUpdate();
         }
     }
 
     private void putAll(@NotNull StoreId id, @NotNull KeyValueScopedOps.PutAllOp<?, ?> op) throws SQLException, BackendException {
-        String table = dialect.quoteIdentifier(id.name());
+        if (op.values().isEmpty()) return;
+        op.values().keySet().forEach(KeyValueScoped::validateKey);
+        String table = dialect.quoteIdentifier(id.physicalName());
         String sql = dialect.kvUpsertSql(table);
         String legacyInsert = legacyKvInsertSql(table);
         String legacyUpdate = legacyKvUpdateSql(table);
         long now = System.currentTimeMillis();
         try (Connection c = ds.getConnection()) {
-            boolean priorAutoCommit = c.getAutoCommit();
-            c.setAutoCommit(false);
-            try {
+            try (SqlTransaction tx = new SqlTransaction(c)) {
                 if (dialect.usesLegacySqliteUpsert()) {
                     for (Map.Entry<String, ?> e : op.values().entrySet()) {
                         if (e.getValue() == null) {
@@ -392,21 +401,18 @@ public final class SqlKeyValueScopedAdapter implements KindAdapter<KeyValueScope
                             ps.setLong(5, now);
                             ps.addBatch();
                         }
+                        WriteGuard.verify();
                         ps.executeBatch();
                     }
                 }
-                c.commit();
-            } catch (Exception e) {
-                try { c.rollback(); } catch (SQLException ignored) {}
-                throw e;
-            } finally {
-                c.setAutoCommit(priorAutoCommit);
+                tx.commit();
             }
         }
     }
 
     private void remove(@NotNull StoreId id, @NotNull KeyValueScopedOps.RemoveOp<?> op) throws SQLException {
-        String table = dialect.quoteIdentifier(id.name());
+        KeyValueScoped.validateKey(op.key());
+        String table = dialect.quoteIdentifier(id.physicalName());
         try (Connection c = ds.getConnection();
              PreparedStatement ps = c.prepareStatement(
                  "DELETE FROM " + table
@@ -416,12 +422,13 @@ public final class SqlKeyValueScopedAdapter implements KindAdapter<KeyValueScope
             ps.setString(1, String.valueOf(op.scope()));
             ps.setString(2, String.valueOf(op.scopeKey()));
             ps.setString(3, op.key());
+            WriteGuard.verify();
             ps.executeUpdate();
         }
     }
 
     private void removeAll(@NotNull StoreId id, @NotNull KeyValueScopedOps.RemoveAllOp<?> op) throws SQLException {
-        String table = dialect.quoteIdentifier(id.name());
+        String table = dialect.quoteIdentifier(id.physicalName());
         try (Connection c = ds.getConnection();
              PreparedStatement ps = c.prepareStatement(
                  "DELETE FROM " + table
@@ -429,12 +436,13 @@ public final class SqlKeyValueScopedAdapter implements KindAdapter<KeyValueScope
                      + " AND " + dialect.quoteIdentifier("scope_key") + " = ?")) {
             ps.setString(1, String.valueOf(op.scope()));
             ps.setString(2, String.valueOf(op.scopeKey()));
+            WriteGuard.verify();
             ps.executeUpdate();
         }
     }
 
     private long count(@NotNull StoreId id, @NotNull KeyValueScopedOps.CountOp<?> op) throws SQLException {
-        String table = dialect.quoteIdentifier(id.name());
+        String table = dialect.quoteIdentifier(id.physicalName());
         try (Connection c = ds.getConnection();
              PreparedStatement ps = c.prepareStatement(
                  "SELECT COUNT(*) FROM " + table

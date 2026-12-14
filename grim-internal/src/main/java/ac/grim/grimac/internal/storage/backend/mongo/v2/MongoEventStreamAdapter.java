@@ -3,6 +3,7 @@ package ac.grim.grimac.internal.storage.backend.mongo.v2;
 import ac.grim.grimac.api.storage.backend.BackendException;
 import ac.grim.grimac.api.storage.backend.KindAdapter;
 import ac.grim.grimac.api.storage.backend.StorageEventHandler;
+import ac.grim.grimac.internal.storage.core.BufferedWriteHandler;
 import ac.grim.grimac.api.storage.category.Capability;
 import ac.grim.grimac.api.storage.category.Category;
 import ac.grim.grimac.api.storage.kind.EventStream;
@@ -18,12 +19,17 @@ import ac.grim.grimac.internal.storage.codec.bson.BsonBinaries;
 import ac.grim.grimac.internal.storage.codec.bson.BsonTsCodec;
 import ac.grim.grimac.internal.storage.codec.bson.BsonTsCodecImpl;
 import ac.grim.grimac.internal.storage.codec.bson.BsonCodecs;
+import ac.grim.grimac.internal.storage.core.WriteGuard;
+import ac.grim.grimac.internal.storage.retention.DeleteOlderThanOp;
 import com.mongodb.client.MongoCollection;
 import com.mongodb.client.MongoDatabase;
 import com.mongodb.client.model.Aggregates;
 import com.mongodb.client.model.CreateCollectionOptions;
+import com.mongodb.MongoCommandException;
 import com.mongodb.client.model.Filters;
 import com.mongodb.client.model.Indexes;
+import com.mongodb.client.model.Projections;
+import com.mongodb.client.model.Sorts;
 import com.mongodb.client.model.TimeSeriesGranularity;
 import com.mongodb.client.model.TimeSeriesOptions;
 import org.bson.BsonWriter;
@@ -66,6 +72,7 @@ public final class MongoEventStreamAdapter implements KindAdapter<EventStream<?,
 
     /** {@code MongoCommandException} error code for "namespace already exists". */
     private static final int NAMESPACE_EXISTS = 48;
+    private static final int UNAUTHORIZED = 13;
 
     private final @NotNull MongoDatabase db;
     private final @NotNull Logger logger;
@@ -84,6 +91,9 @@ public final class MongoEventStreamAdapter implements KindAdapter<EventStream<?,
     // ============================== KindAdapter SPI ==============================
 
     @SuppressWarnings("unchecked")
+    /** The TTL earlier builds gave the violations collection: 180 days. */
+    static final long LEGACY_BUILTIN_TTL_SECONDS = 180L * 24L * 60L * 60L;
+
     @Override
     public @NotNull Class<EventStream<?, ?>> kindType() {
         return (Class<EventStream<?, ?>>) (Class<?>) EventStream.class;
@@ -100,15 +110,17 @@ public final class MongoEventStreamAdapter implements KindAdapter<EventStream<?,
 
     @Override
     public void ensureStore(@NotNull StoreId id, @NotNull EventStream<?, ?> kind) throws BackendException {
-        String coll = id.name();
+        String coll = id.physicalName();
         try {
             if (!collectionExists(coll)) {
+                new MongoV6Migration(db, coll).requireFresh();
                 CreateCollectionOptions opts = new CreateCollectionOptions()
                     .timeSeriesOptions(buildTimeSeriesOptions(kind));
                 if (kind.retention() != null) {
                     opts.expireAfter(kind.retention().toSeconds(), java.util.concurrent.TimeUnit.SECONDS);
                 }
                 try {
+                    WriteGuard.verify();
                     db.createCollection(coll, opts);
                     logger.info(() -> "created timeseries collection " + coll
                         + " (meta=" + kind.partitionFields()
@@ -119,8 +131,10 @@ public final class MongoEventStreamAdapter implements KindAdapter<EventStream<?,
                     logger.fine(() -> "timeseries collection " + coll
                         + " was created concurrently by another instance; continuing");
                 }
+            } else {
+                dropBuiltinTtl(coll, kind);
             }
-            ensureIndexes(coll, kind);
+            ensureIndexes(db.getCollection(coll), kind, logger);
         } catch (RuntimeException e) {
             throw new BackendException("failed to ensure timeseries collection " + coll, e);
         }
@@ -129,7 +143,8 @@ public final class MongoEventStreamAdapter implements KindAdapter<EventStream<?,
     @Override
     public void dropStore(@NotNull StoreId id, @NotNull EventStream<?, ?> kind) throws BackendException {
         try {
-            db.getCollection(id.name()).drop();
+            WriteGuard.verify();
+            db.getCollection(id.physicalName()).drop();
             docCollections.remove(id.qualified());
             rawCollections.remove(id.qualified());
         } catch (RuntimeException e) {
@@ -174,6 +189,9 @@ public final class MongoEventStreamAdapter implements KindAdapter<EventStream<?,
                 deleteOlderThan(id, kind, d);
                 return null;
             }
+            if (op instanceof DeleteOlderThanOp d) {
+                return (R) Long.valueOf(deleteOlderThanBatch(id, d));
+            }
             throw new UnsupportedOperationException(
                 "MongoEventStreamAdapter does not handle " + op.getClass().getName());
         } catch (RuntimeException e) {
@@ -192,6 +210,36 @@ public final class MongoEventStreamAdapter implements KindAdapter<EventStream<?,
     }
 
     // ============================== ensureStore helpers ==============================
+
+    /**
+     * Earlier builds created the violations collection with a fixed 180-day TTL, which
+     * deleted history whatever the retention config said. Deletion now only happens through
+     * the opt-in retention sweeper, so that TTL is switched off. A TTL of any other length
+     * was set by the operator and is left alone.
+     */
+    private void dropBuiltinTtl(@NotNull String coll, @NotNull EventStream<?, ?> kind) {
+        if (kind.retention() != null) return;
+        Document info = db.listCollections().filter(new Document("name", coll)).first();
+        if (info == null) return;
+        Object options = info.get("options");
+        if (!(options instanceof Document opts)) return;
+        Object ttl = opts.get("expireAfterSeconds");
+        if (!(ttl instanceof Number n) || n.longValue() != LEGACY_BUILTIN_TTL_SECONDS) return;
+        try {
+            WriteGuard.verify();
+            db.runCommand(new Document("collMod", coll).append("expireAfterSeconds", "off"));
+            logger.info(() -> "[grim-datastore] switched off the built-in 180-day expiry on " + coll
+                + "; old violations are now deleted only when retention is enabled");
+        } catch (MongoCommandException e) {
+            // Say why, without a stack trace: this repeats on every start until someone acts on it.
+            String reason = e.getErrorCode() == UNAUTHORIZED
+                ? "the database user may not run collMod (it needs the collMod action, for example from the dbAdmin role)"
+                : "MongoDB refused collMod (" + e.getErrorCodeName() + " " + e.getErrorCode() + ": " + e.getErrorMessage() + ")";
+            logger.warning("[grim-datastore] could not switch off the built-in 180-day expiry on " + coll + ": "
+                + reason + ". Violations older than 180 days keep being deleted by MongoDB until it is switched off,"
+                + " for example by an admin: db.runCommand({collMod: \"" + coll + "\", expireAfterSeconds: \"off\"})");
+        }
+    }
 
     private boolean collectionExists(@NotNull String name) {
         for (String existing : db.listCollectionNames()) {
@@ -231,14 +279,25 @@ public final class MongoEventStreamAdapter implements KindAdapter<EventStream<?,
      * {@code createIndex} is idempotent — Mongo returns the existing index
      * name when the spec matches.
      */
-    private void ensureIndexes(@NotNull String coll, @NotNull EventStream<?, ?> kind) {
-        MongoCollection<Document> c = db.getCollection(coll);
-        c.createIndex(Indexes.ascending(kind.timestampField()));
+    static void ensureIndexes(MongoCollection<Document> c, EventStream<?, ?> kind, Logger logger) {
+        // Each index is skipped when an existing one leads with the same fields (see IndexCoverage).
+        // Names are the ones Mongo generates for these keys, so the defaults themselves log nothing.
+        MongoCoveringIndexes existing = MongoCoveringIndexes.read(c, logger);
+        String ts = kind.timestampField();
+        if (!existing.covered(ts + "_1", List.of(ts), false)) {
+            WriteGuard.verify();
+            c.createIndex(Indexes.ascending(ts));
+        }
         for (String partition : kind.partitionFields()) {
-            c.createIndex(Indexes.ascending("meta." + partition));
-            c.createIndex(Indexes.compoundIndex(
-                Indexes.ascending("meta." + partition),
-                Indexes.ascending(kind.timestampField())));
+            String meta = "meta." + partition;
+            if (!existing.covered(meta + "_1", List.of(meta), false)) {
+                WriteGuard.verify();
+                c.createIndex(Indexes.ascending(meta));
+            }
+            if (!existing.covered(meta + "_1_" + ts + "_1", List.of(meta, ts), false)) {
+                WriteGuard.verify();
+                c.createIndex(Indexes.compoundIndex(Indexes.ascending(meta), Indexes.ascending(ts)));
+            }
         }
     }
 
@@ -247,55 +306,38 @@ public final class MongoEventStreamAdapter implements KindAdapter<EventStream<?,
     /** Per-thread BSON buffer pool. One {@link MongoBsonBuffer} per JVM thread. */
     private static final ThreadLocal<MongoBsonBuffer> BSON_BUFFER = ThreadLocal.withInitial(MongoBsonBuffer::new);
 
-    private final class EventStreamHandler<E> implements StorageEventHandler<E> {
+    private final class EventStreamHandler<E> extends BufferedWriteHandler<E, RawBsonDocument> {
 
         private final @NotNull StoreId id;
         private final @NotNull MongoCollection<RawBsonDocument> coll;
         private final @NotNull Function<E, Object> eventToRecord;
         @SuppressWarnings({"rawtypes", "unchecked"})
         private final @NotNull BsonTsCodec codec;
-        private final @NotNull List<RawBsonDocument> pending = new ArrayList<>();
-        private final int flushCap;
 
         @SuppressWarnings({"rawtypes", "unchecked"})
         EventStreamHandler(@NotNull StoreId id, @NotNull EventStream<E, ?> kind, @NotNull MongoCollection<RawBsonDocument> coll) {
+            super(batchFlushCap);
             this.id = id;
             this.coll = coll;
             this.eventToRecord = (Function) kind.eventToRecord();
             this.codec = BsonCodecs.timeseries(kind.recordType());
-            this.flushCap = batchFlushCap;
         }
 
         @Override
-        @SuppressWarnings({"rawtypes", "unchecked"})
-        public void onEvent(E event, long sequence, boolean endOfBatch) throws BackendException {
-            try {
-                Object record = eventToRecord.apply(event);
-                MongoBsonBuffer pool = BSON_BUFFER.get();
-                org.bson.BsonBinaryWriter writer = pool.writer();
-                try {
-                    codec.encode(record, writer);
-                } finally {
-                    writer.close();
-                }
-                pending.add(pool.snapshot());
-                if (endOfBatch || pending.size() >= flushCap) {
-                    flush();
-                }
-            } catch (RuntimeException e) {
-                throw new BackendException("encode failed for " + id, e);
+        @SuppressWarnings("unchecked")
+        protected RawBsonDocument encode(E event) {
+            Object record = eventToRecord.apply(event);
+            MongoBsonBuffer buffer = BSON_BUFFER.get();
+            try (org.bson.BsonBinaryWriter writer = buffer.writer()) {
+                codec.encode(record, writer);
             }
+            return buffer.snapshot();
         }
 
-        private void flush() throws BackendException {
-            if (pending.isEmpty()) return;
-            try {
-                coll.insertMany(pending);
-            } catch (RuntimeException e) {
-                throw new BackendException("insert failed for " + id, e);
-            } finally {
-                pending.clear();
-            }
+        @Override
+        protected void writeBatch(List<RawBsonDocument> rows) {
+            verifyLease();
+            coll.insertMany(rows);
         }
     }
 
@@ -314,9 +356,13 @@ public final class MongoEventStreamAdapter implements KindAdapter<EventStream<?,
     }
 
     private <R> Page<R> rangeByTime(@NotNull StoreId id, @NotNull EventStream<?, ?> kind, @NotNull EventStreamOps.RangeByTimeOp<?> r) {
-        Bson timeFilter = Filters.and(
-            Filters.gte(kind.timestampField(), new Date(r.fromEpochMs())),
-            Filters.lt(kind.timestampField(), new Date(r.toEpochMs())));
+        // Mongo expands time-series range predicates by the bucket span. At either
+        // long limit this overflows. Every BSON date is >= MIN and only MAX fails < MAX.
+        String field = kind.timestampField();
+        Date end = new Date(r.toEpochMs());
+        Bson upper = r.toEpochMs() == Long.MAX_VALUE ? Filters.ne(field, end) : Filters.lt(field, end);
+        Bson timeFilter = r.fromEpochMs() == Long.MIN_VALUE ? upper
+            : Filters.and(Filters.gte(field, new Date(r.fromEpochMs())), upper);
         Bson filter = applyCursor(timeFilter, kind, r.cursor(), null);
         int pageSize = Math.max(1, r.pageSize());
         List<Document> docs = new ArrayList<>(pageSize + 1);
@@ -363,17 +409,41 @@ public final class MongoEventStreamAdapter implements KindAdapter<EventStream<?,
     }
 
     private void deleteByPartition(@NotNull StoreId id, @NotNull EventStreamOps.DeleteByPartitionOp op) {
+        WriteGuard.verify();
         rawDocColl(id).deleteMany(partitionEq(op.partition(), op.key()));
     }
 
     /**
-     * NOTE: this op requires Mongo 5.0.6+ on a timeseries collection. Mongo
-     * 5.0.5 only permits time-series deletes whose query matches metaField;
-     * a pure timestamp filter fails on that patch. For retention-based
-     * cleanup, prefer the native TTL set via {@code kind.retention()} at
-     * {@code ensureStore} (works on every 5.0.x).
+     * Retention's batched delete: at most about {@code limit} events per call ({@code 0} = all). Mongo takes no
+     * collection lock, but one unbounded delete of a large backlog runs past the sweeper's batch timeout, cannot
+     * be stopped between batches and floods the oplog in one go. A time-series collection deletes efficiently by
+     * its time field and scans for anything else (such as {@code _id}), so a batch is everything up to the
+     * {@code limit}-th oldest matching event, found through the time field's index. Events sharing that exact
+     * timestamp are deleted together, so a batch can exceed {@code limit} by those ties.
+     * <p>
+     * Needs MongoDB 7.0 or newer, as does {@link #deleteOlderThan}: before 7.0 a delete from a time-series
+     * collection may only filter on the meta field, and this one filters on the time field, so the server refuses
+     * it. With the built-in expiry switched off ({@link #dropBuiltinTtl}) nothing else deletes old events there.
      */
+    private long deleteOlderThanBatch(@NotNull StoreId id, @NotNull DeleteOlderThanOp op) {
+        List<Bson> filters = new ArrayList<>();
+        for (String field : op.fields()) filters.add(Filters.lt(field, new Date(op.cutoffEpochMs())));
+        Bson older = Filters.and(filters);
+        MongoCollection<Document> collection = rawDocColl(id);
+        if (op.limit() == 0) {
+            WriteGuard.verify();
+            return collection.deleteMany(older).getDeletedCount();
+        }
+        String field = op.fields().get(0);
+        Document boundary = collection.find(older).sort(Sorts.ascending(field)).skip(op.limit() - 1).limit(1)
+            .projection(Projections.include(field)).first();
+        Bson batch = boundary == null ? older : Filters.and(older, Filters.lte(field, boundary.get(field)));
+        WriteGuard.verify();
+        return collection.deleteMany(batch).getDeletedCount();
+    }
+
     private void deleteOlderThan(@NotNull StoreId id, @NotNull EventStream<?, ?> kind, @NotNull EventStreamOps.DeleteOlderThanOp op) {
+        WriteGuard.verify();
         rawDocColl(id).deleteMany(Filters.lt(kind.timestampField(), new Date(op.cutoffEpochMs())));
     }
 
@@ -478,11 +548,11 @@ public final class MongoEventStreamAdapter implements KindAdapter<EventStream<?,
 
     private @NotNull MongoCollection<RawBsonDocument> rawCollection(@NotNull StoreId id) {
         return rawCollections.computeIfAbsent(id.qualified(),
-            k -> db.getCollection(id.name(), RawBsonDocument.class));
+            k -> db.getCollection(id.physicalName(), RawBsonDocument.class));
     }
 
     private @NotNull MongoCollection<Document> rawDocColl(@NotNull StoreId id) {
         return docCollections.computeIfAbsent(id.qualified(),
-            k -> db.getCollection(id.name()));
+            k -> db.getCollection(id.physicalName()));
     }
 }

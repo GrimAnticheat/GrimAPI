@@ -3,7 +3,7 @@ package ac.grim.grimac.internal.storage.backend.sqlite.v2;
 import ac.grim.grimac.api.storage.backend.BackendConfig;
 import ac.grim.grimac.api.storage.backend.BackendContext;
 import ac.grim.grimac.api.storage.backend.KindAdapter;
-import ac.grim.grimac.api.storage.category.Categories;
+import ac.grim.grimac.api.storage.category.BuiltinStores;
 import ac.grim.grimac.api.storage.event.ViolationEvent;
 import ac.grim.grimac.api.storage.kind.EventStream;
 import ac.grim.grimac.api.storage.registry.StoreId;
@@ -58,7 +58,7 @@ class SqliteLegacyViolationIdRebuildTest {
         seedLegacyTable(db, session, player);
 
         SqliteBackendConfig cfg = SqliteBackendConfig.defaults(DB_RELATIVE);
-        SqliteBackendV2 backend = new SqliteBackendV2(cfg);
+        SqliteBackend backend = new SqliteBackend(cfg);
         try {
             backend.init(ctx(cfg, tempDir));
             EventStream kind = V2BuiltinKinds.violations();
@@ -71,7 +71,7 @@ class SqliteLegacyViolationIdRebuildTest {
             // The write path must no longer raise SQLITE_MISMATCH. The id
             // is a UUIDv7 (as on the real write path) so the ORDER BY id
             // assertion below stays deterministic.
-            var handler = adapter.writeHandler(id, kind, Categories.VIOLATION);
+            var handler = adapter.writeHandler(id, kind, BuiltinStores.VIOLATIONS);
             ViolationEvent event = new ViolationEvent()
                 .id(UuidV7.fromTimestampMs(BASE_TS + 60_000, 0))
                 .sessionId(session)

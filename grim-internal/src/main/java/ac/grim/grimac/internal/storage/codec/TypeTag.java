@@ -22,7 +22,7 @@ public enum TypeTag {
     BYTES,
     UUID,
     ENUM,
-    FLOAT_ARRAY,        // for @Searchable(VECTOR)
+    FLOAT_ARRAY,
     NESTED_SEALED;      // sealed-interface payload with discriminator
 
     /** Map a record component's static Java type to a tag. */

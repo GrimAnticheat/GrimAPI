@@ -6,26 +6,51 @@ import ac.grim.grimac.api.storage.DeletionReport;
 import ac.grim.grimac.api.storage.backend.Backend;
 import ac.grim.grimac.api.storage.backend.BackendException;
 import ac.grim.grimac.api.storage.backend.KindAdapter;
-import ac.grim.grimac.api.storage.category.Categories;
+import ac.grim.grimac.api.storage.blob.BlobStore;
+import ac.grim.grimac.api.storage.category.BuiltinStores;
+import ac.grim.grimac.api.storage.category.Capability;
 import ac.grim.grimac.api.storage.category.Category;
 import ac.grim.grimac.api.storage.config.WritePathConfig;
-import ac.grim.grimac.api.storage.event.ViolationEvent;
+import ac.grim.grimac.api.storage.extension.ExtensionStoreHandle;
+import ac.grim.grimac.api.storage.instance.ServerOwnershipGate;
+import ac.grim.grimac.api.storage.kind.Counter;
 import ac.grim.grimac.api.storage.kind.DataKind;
+import ac.grim.grimac.api.storage.kind.Entity;
+import ac.grim.grimac.api.storage.kind.EventStream;
+import ac.grim.grimac.api.storage.kind.KeyValueScoped;
 import ac.grim.grimac.api.storage.kind.Operation;
+import ac.grim.grimac.api.storage.kind.ops.CounterOps;
 import ac.grim.grimac.api.storage.kind.ops.EntityOps;
 import ac.grim.grimac.api.storage.kind.ops.EventStreamOps;
-import ac.grim.grimac.api.storage.instance.ServerOwnershipGate;
-import ac.grim.grimac.api.storage.query.DeleteCriteria;
-import ac.grim.grimac.api.storage.query.Deletes;
-import ac.grim.grimac.api.storage.query.Page;
-import ac.grim.grimac.api.storage.query.Queries;
-import ac.grim.grimac.api.storage.query.Query;
-import ac.grim.grimac.internal.storage.util.UuidV7;
+import ac.grim.grimac.api.storage.kind.ops.KeyValueScopedOps;
+import ac.grim.grimac.api.storage.model.SettingScope;
+import ac.grim.grimac.api.storage.registry.ExtensionId;
+import ac.grim.grimac.api.storage.registry.Migration;
+import ac.grim.grimac.api.storage.registry.MigrationContext;
+import ac.grim.grimac.api.storage.registry.StoreId;
+import ac.grim.grimac.api.storage.registry.StoreRegistry;
+import ac.grim.grimac.internal.storage.blob.FileBlobStore;
+import ac.grim.grimac.internal.storage.blob.GatedBlobStore;
+import ac.grim.grimac.internal.storage.category.CounterCategoryImpl;
+import ac.grim.grimac.internal.storage.category.EntityCategoryImpl;
+import ac.grim.grimac.internal.storage.category.EventStreamCategoryImpl;
+import ac.grim.grimac.internal.storage.category.KeyValueScopedCategoryImpl;
+import ac.grim.grimac.internal.storage.extension.ExtensionStoreHandleImpl;
 import org.jetbrains.annotations.ApiStatus;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.EnumSet;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.IdentityHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
@@ -35,37 +60,44 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
+import java.util.logging.Level;
 import java.util.logging.Logger;
 
 /**
- * Shared-impl {@link DataStore}. Hosts a per-category Disruptor ring via
- * {@link RingRegistry}, routes submits to the right ring via {@link CategoryRouter},
- * and runs reads on a small shared executor so the caller thread (e.g. netty or
- * main) doesn't block on backend latency.
+ * Unified V2 {@link DataStore}. Hosts per-category Disruptor rings via
+ * {@link RingRegistry}, dispatches typed {@link Operation}s through
+ * {@link V2Routes}, exposes optional streaming {@link BlobStore} access, and
+ * supports dynamic extension store registration via {@link StoreRegistry} and
+ * {@link ExtensionStoreHandle}.
  */
 @ApiStatus.Internal
 public final class DataStoreImpl implements DataStore {
 
-    private final CategoryRouter router;
     private final RingRegistry rings;
     private final ExecutorService reader;
     private final AggregateDataStoreMetrics metrics;
     private final long shutdownDrainTimeoutMs;
     private final Logger logger;
+    private final List<Runnable> closeListeners = new ArrayList<>();
+    private final StoreRegistryImpl registry = new StoreRegistryImpl();
+    private final Set<StoreId> changingStores = new HashSet<>();
+    private final Map<StoreId, Set<ExtensionStoreHandleImpl>> bindings = new HashMap<>();
+    // Null while queued. A running operation pins its category until the adapter returns.
+    private final Map<CompletableFuture<?>, Category<?>> operations = new IdentityHashMap<>();
+    private final Object blobLifecycleLock = new Object();
+
+    private volatile boolean started;
     private volatile boolean closed;
+    private long drainDeadline;
     private volatile ServerOwnershipGate ownershipGate = ServerOwnershipGate.disabled();
-
-    /**
-     * v2 routing table — categories registered on the new
-     * {@code BackendV2}/{@code KindAdapter} SPI. Initially empty; populated
-     * via {@link #withV2Routes(V2Routes)} during startup wiring.
-     */
     private volatile V2Routes v2Routes = V2Routes.empty();
+    private volatile @Nullable GatedBlobStore blobStore;
+    private volatile @Nullable Backend defaultExtensionBackend;
 
-    public DataStoreImpl(CategoryRouter router, WritePathConfig writePath, Logger logger) {
-        this.router = router;
-        this.logger = logger;
-        this.rings = new RingRegistry(writePath, logger);
+    public DataStoreImpl(@NotNull WritePathConfig writePath, @NotNull Logger logger) {
+        this.logger = Objects.requireNonNull(logger, "logger");
+        this.rings = new RingRegistry(Objects.requireNonNull(writePath, "writePath"), logger)
+                .withWriteGate(ownershipGate);
         this.metrics = new AggregateDataStoreMetrics(rings);
         this.shutdownDrainTimeoutMs = writePath.shutdownDrainTimeoutMs();
         AtomicInteger readerSeq = new AtomicInteger();
@@ -76,471 +108,464 @@ public final class DataStoreImpl implements DataStore {
         });
     }
 
-    /** Install v2 routes (categories backed by {@code BackendV2}/{@code KindAdapter}). */
     public DataStoreImpl withV2Routes(@NotNull V2Routes v2Routes) {
-        this.v2Routes = v2Routes;
+        this.v2Routes = Objects.requireNonNull(v2Routes, "v2Routes");
         return this;
     }
 
     public V2Routes v2Routes() { return v2Routes; }
 
-    public DataStoreImpl withOwnershipGate(@NotNull ServerOwnershipGate ownershipGate) {
-        this.ownershipGate = ownershipGate;
-        this.rings.withWriteGate(() -> this.ownershipGate.allowWrites());
+    public DataStoreImpl withBlobStore(@Nullable BlobStore blobStore) {
+        this.blobStore = blobStore == null
+                ? null
+                : new GatedBlobStore(blobStore, this::requireOpen, this::beginWrite);
         return this;
     }
 
-    /**
-     * Wires one ring per routed category. Must be called after
-     * {@link CategoryRouter} is populated, backends are {@code init}ed,
-     * and {@link #withV2Routes(V2Routes)} has been called (if v2
-     * bootstrap is enabled). For categories with a v2 route, the ring's
-     * writeHandler comes from the v2 adapter so writes land in the v7
-     * physical layout. Otherwise the legacy backend's writeHandler is
-     * used.
-     */
-    public void start() {
-        try {
-            // Register rings for legacy-routed categories
-            for (Category<?> cat : router.routedCategories()) registerRingFor(cat);
-            // Register rings for v2-only categories (not in the legacy
-            // router but present in v2Routes). This covers the v2-only
-            // cutover mode where the CategoryRouter is empty.
-            if (!v2Routes.isEmpty()) {
-                for (Category<?> cat : v2RoutedCategories()) {
-                    if (!rings.hasRing(cat)) registerRingFor(cat);
+    public DataStoreImpl withDefaultExtensionBackend(@Nullable Backend backend) {
+        this.defaultExtensionBackend = backend;
+        return this;
+    }
+
+    public DataStoreImpl withOwnershipGate(@NotNull ServerOwnershipGate ownershipGate) {
+        ServerOwnershipGate gate = Objects.requireNonNull(ownershipGate, "ownershipGate");
+        synchronized (blobLifecycleLock) {
+            this.ownershipGate = gate;
+            this.rings.withWriteGate(gate);
+        }
+        return this;
+    }
+
+    /** Wires one Disruptor ring for every currently routed category and enables live dynamic registration. */
+    public synchronized void start() {
+        if (closed) throw new IllegalStateException("DataStore is closed");
+        if (started) return;
+        for (Category<?> cat : v2Routes.categories()) {
+            try {
+                registerRingFor(cat);
+            } catch (BackendException | RuntimeException failure) {
+                for (Category<?> installed : v2Routes.categories()) rings.detach(installed, 0L);
+                StoreId id = storeIdOf(cat);
+                if (id != null && !id.isBuiltin()) {
+                    v2Routes = v2Routes.withoutStore(id);
+                    bindings.remove(id);
                 }
+                throw new IllegalStateException("failed to start DataStore ring for " + cat.id(), failure);
             }
-        } catch (BackendException e) {
-            throw new RuntimeException("failed to start DataStore ring", e);
+        }
+        started = true;
+    }
+
+    /** Creates an isolated {@link ExtensionStoreHandle} routed to {@code backend}. */
+    public @NotNull ExtensionStoreHandle extensionHandle(@NotNull ExtensionId id, @NotNull Backend backend) {
+        requireOpen();
+        return new ExtensionStoreHandleImpl(id, this, backend);
+    }
+
+    /** Creates an isolated {@link ExtensionStoreHandle} routed to the configured default extension backend. */
+    public @NotNull ExtensionStoreHandle extensionHandle(@NotNull ExtensionId id) {
+        requireOpen();
+        if (defaultExtensionBackend == null && blobStore == null) {
+            throw new IllegalStateException("No storage backend is available for extensions");
+        }
+        return new ExtensionStoreHandleImpl(id, this, defaultExtensionBackend);
+    }
+
+    /**
+     * Dynamically register a store on {@code backend}: validates capabilities,
+     * runs {@code ensureStore}, installs the route, and starts its write ring
+     * immediately if {@link #start()} has already been called.
+     */
+    public <E, R, K extends DataKind<E, R>> @NotNull Category<E> registerStore(
+            @NotNull StoreId id,
+            @NotNull K kind,
+            @NotNull Backend backend) {
+        return registerStore(id, kind, backend, null);
+    }
+
+    @SuppressWarnings("unchecked")
+    public <E, R, K extends DataKind<E, R>> @NotNull Category<E> registerStore(
+            @NotNull StoreId id, @NotNull K kind, @NotNull Backend backend,
+            @Nullable ExtensionStoreHandleImpl owner) {
+        WriteLease lease = beginWrite();
+        synchronized (this) {
+            lease.verify();
+            if (owner != null) owner.requireActive();
+            if (changingStores.contains(id)) throw new IllegalStateException("Store is being changed: " + id);
+
+            Category<?> existingCat = v2Routes.categoryFor(id);
+            if (existingCat != null) {
+                V2Routes.Route<?> existingRoute = v2Routes.routeFor(existingCat);
+                if (isSameKind(existingRoute.kind(), kind) && existingRoute.backend() == backend) {
+                    if (owner != null) bindings.computeIfAbsent(id, ignored -> new HashSet<>()).add(owner);
+                    return (Category<E>) existingCat;
+                }
+                throw new IllegalStateException("conflicting registration for store " + id
+                        + " (existing kind=" + existingRoute.kind().name()
+                        + " on backend=" + existingRoute.backend().id()
+                        + "; attempted kind=" + kind.name()
+                        + " on backend=" + backend.id() + ")");
+            }
+            changingStores.add(id);
+        }
+        try {
+            return installStore(id, kind, backend, lease, owner);
+        } finally {
+            finishChange(id);
         }
     }
 
-    /** Categories registered in v2Routes. Used by start() to ensure rings exist. */
-    private java.util.Set<Category<?>> v2RoutedCategories() {
-        // V2Routes doesn't expose its key set. We probe the known
-        // builtin categories. Extension categories (Phase 3+) would
-        // need a V2Routes.categories() accessor.
-        java.util.Set<Category<?>> out = new java.util.LinkedHashSet<>();
-        for (Category<?> c : new Category<?>[] {
-                Categories.VIOLATION, Categories.SESSION,
-                Categories.PLAYER_IDENTITY, Categories.SETTING,
-                Categories.SERVER_STARTUP, Categories.VERBOSE_SCHEMA,
-                Categories.CHECK_CATALOG }) {
-            if (v2Routes.contains(c)) out.add(c);
+    private <E, R, K extends DataKind<E, R>> Category<E> installStore(
+            StoreId id, K kind, Backend backend, WriteLease lease, @Nullable ExtensionStoreHandleImpl owner) {
+        EnumSet<Capability> missing = EnumSet.copyOf(kind.requiredCapabilities());
+        missing.removeAll(backend.capabilities());
+        if (!missing.isEmpty()) {
+            throw new IllegalStateException("backend '" + backend.id()
+                    + "' lacks required capabilities " + missing + " for store " + id);
         }
-        return out;
+
+        KindAdapter<K> adapter = backend.adapterFor(kind).orElseThrow(
+                () -> new IllegalStateException("backend '" + backend.id()
+                        + "' has no adapter for kind " + kind.getClass().getSimpleName()));
+        try {
+            WriteGuard.run(lease::verify, () -> {
+                adapter.ensureStore(id, kind);
+                List<Migration<K>> migrations = adapter.migrations(kind);
+                if (migrations.isEmpty()) return;
+                MigrationContext context = backend.unwrap(MigrationContext.class).orElseGet(() -> new MigrationContext() {});
+                for (Migration<K> migration : migrations) {
+                    WriteGuard.verify();
+                    migration.apply(context, id, kind);
+                }
+            });
+        } catch (Exception e) {
+            throw new IllegalStateException("Could not prepare " + id + " on " + backend.id(), e);
+        }
+
+        Category<E> category = createCategory(id, kind);
+        V2Routes.Route<K> route = new V2Routes.Route<>(id, backend, adapter, kind);
+        synchronized (this) {
+            lease.verify();
+            if (owner != null) owner.requireActive();
+            // Do not publish a route until its event factory and consumer have started.
+            // ensureStore may have opened pre-existing data, so never drop on failure.
+            try {
+                if (started) rings.register(category, backend, adapter, id, kind);
+                // Extension event factories run during ring construction and can revoke the handle.
+                lease.verify();
+                if (owner != null) owner.requireActive();
+                v2Routes = v2Routes.withRoute(category, route);
+            } catch (BackendException | RuntimeException failure) {
+                rings.detach(category, 0L);
+                throw new IllegalStateException("failed to start ring for " + id, failure);
+            }
+            if (owner != null) bindings.computeIfAbsent(id, ignored -> new HashSet<>()).add(owner);
+        }
+        return category;
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    public void unregisterStore(@NotNull StoreId id) throws BackendException {
+        if (id.isBuiltin()) throw new IllegalArgumentException("cannot unregister builtin store: " + id);
+        WriteLease lease = beginWrite();
+        Category<?> cat;
+        V2Routes.Route<?> route;
+        synchronized (this) {
+            requireOpen();
+            if (changingStores.contains(id)) throw new IllegalStateException("Store is being removed: " + id);
+            cat = v2Routes.categoryFor(id);
+            if (cat == null) return;
+            changingStores.add(id);
+            route = v2Routes.routeFor(cat);
+            v2Routes = v2Routes.withoutStore(id);
+        }
+        try {
+            // Reserve this ID while draining and dropping. No datastore, blob or lease
+            // monitor is held during the backend operation. A failed drop remains retryable.
+            awaitOperations(cat);
+            if (started) rings.unregister(cat, shutdownDrainTimeoutMs);
+            WriteGuard.run(lease::verify, () -> ((KindAdapter) route.adapter()).dropStore(id, route.kind()));
+            synchronized (this) {
+                bindings.remove(id);
+            }
+        } catch (BackendException | RuntimeException failure) {
+            synchronized (this) {
+                if (!closed) {
+                    try {
+                        if (started && !rings.hasRing(cat)) {
+                            rings.register(cat, route.backend(), (KindAdapter) route.adapter(), id, route.kind());
+                        }
+                        v2Routes = v2Routes.withRoute(cat, route);
+                    } catch (BackendException | RuntimeException restart) {
+                        bindings.remove(id);
+                        failure.addSuppressed(restart);
+                    }
+                }
+            }
+            throw failure;
+        } finally {
+            finishChange(id);
+        }
+    }
+
+    /** Release runtime bindings on last handle close. Only explicit unregister drops persisted data. */
+    public void detach(ExtensionStoreHandleImpl owner) {
+        List<StoreId> removed = new ArrayList<>();
+        synchronized (this) {
+            if (closed) return;
+            bindings.forEach((id, users) -> {
+                if (users.remove(owner) && users.isEmpty() && changingStores.add(id)) removed.add(id);
+            });
+        }
+        removed.forEach(this::finishChange);
+    }
+
+    /** A concurrent close can release the last handle during registration or a failed drop. */
+    private void finishChange(StoreId id) {
+        Category<?> cat;
+        synchronized (this) {
+            Set<ExtensionStoreHandleImpl> users = bindings.get(id);
+            if (closed || users == null || !users.isEmpty()) {
+                changingStores.remove(id);
+                notifyAll();
+                return;
+            }
+            bindings.remove(id);
+            cat = v2Routes.categoryFor(id);
+            v2Routes = v2Routes.withoutStore(id);
+        }
+        try {
+            if (started) rings.detach(cat, shutdownDrainTimeoutMs);
+            awaitOperations(cat);
+        } catch (BackendException timeout) {
+            logger.log(Level.WARNING, "Timed out detaching " + id, timeout);
+        } finally {
+            synchronized (this) {
+                changingStores.remove(id);
+                notifyAll();
+            }
+        }
+    }
+
+    private void awaitOperations(Category<?> cat) throws BackendException {
+        long deadline = RingRegistry.deadline(shutdownDrainTimeoutMs);
+        synchronized (operations) {
+            while (operations.containsValue(cat)) {
+                long remaining = deadline - System.nanoTime();
+                if (remaining <= 0L) throw new BackendException("Operations still running for " + cat.id());
+                try {
+                    TimeUnit.NANOSECONDS.timedWait(operations, remaining);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new BackendException("Interrupted waiting for " + cat.id(), interrupted);
+                }
+            }
+        }
+    }
+
+    /** Returns the {@link StoreId} currently routed for {@code cat}, or {@code null} if unregistered. */
+    public @Nullable StoreId storeIdOf(@NotNull Category<?> cat) {
+        V2Routes.Route<?> route = v2Routes.routeFor(cat);
+        return route == null ? null : route.storeId();
     }
 
     @SuppressWarnings({"unchecked", "rawtypes"})
     private <E> void registerRingFor(Category<E> cat) throws BackendException {
         V2Routes.Route<?> route = v2Routes.routeFor(cat);
-        if (route != null) {
-            rings.register(cat, route.backend(), (KindAdapter) route.adapter(),
-                route.storeId(), route.kind());
-        } else {
-            Backend b = router.backendFor(cat);
-            rings.register(cat, b);
-        }
+        rings.register(cat, route.backend(), (KindAdapter) route.adapter(), route.storeId(), route.kind());
     }
 
     @Override
-    public <E> void submit(Category<E> cat, Consumer<E> configurer) {
-        if (closed) return;
-        if (!ownershipGate.allowWrites()) return;
-        if (cat == Categories.VIOLATION) {
-            submitViolation(configurer);
-            return;
-        }
-        rings.submit(cat, configurer);
+    public <E> void submit(@NotNull Category<E> cat, @NotNull Consumer<E> configurer) {
+        if (!closed) rings.submit(cat, configurer);
     }
 
-    @SuppressWarnings("unchecked")
-    private <E> void submitViolation(Consumer<E> configurer) {
-        rings.submit(Categories.VIOLATION, event -> {
-            ((Consumer<ViolationEvent>) configurer).accept(event);
-            if (event.id() == null) event.id(UuidV7.next());
-        });
+    @Override
+    public <R> @NotNull CompletionStage<R> execute(@NotNull Operation<R> op) {
+        return dispatch(op, null);
     }
 
     @SuppressWarnings({"rawtypes", "unchecked"})
-    @Override
-    public <R> CompletionStage<R> execute(@NotNull Operation<R> op) {
-        if (closed) {
-            CompletableFuture<R> f = new CompletableFuture<>();
-            f.completeExceptionally(new IllegalStateException("DataStore is closed"));
-            return f;
-        }
+    private <R> CompletionStage<R> dispatch(Operation<R> op, @Nullable WriteLease requiredLease) {
         boolean isReadShaped = isReadOperation(op);
-        if (!isReadShaped && !ownershipGate.allowWrites()) {
-            CompletableFuture<R> f = new CompletableFuture<>();
-            f.completeExceptionally(new IllegalStateException(
+        ServerOwnershipGate gate = ownershipGate;
+        long generation = isReadShaped ? 0L : gate.activeLeaseGeneration();
+        if (generation < 0L) {
+            return CompletableFuture.failedFuture(new IllegalStateException(
                     "persistent writes are disabled: " + ownershipGate.closeReason()));
-            return f;
         }
         Category<?> cat = op.category();
         V2Routes.Route<? extends DataKind<?, ?>> route = v2Routes.routeFor(cat);
         if (route == null) {
-            CompletableFuture<R> f = new CompletableFuture<>();
-            f.completeExceptionally(new IllegalArgumentException(
-                "no v2 route registered for category " + cat.id()
-                    + " — operation " + op.getClass().getSimpleName() + " cannot dispatch"));
-            return f;
+            return CompletableFuture.failedFuture(new IllegalArgumentException(
+                    "no route registered for category " + cat.id()
+                            + " — operation " + op.getClass().getSimpleName() + " cannot dispatch"));
         }
-        Executor executor = isReadShaped
-                ? reader
-                : rings.executorForBackendOperation(route.backend(), cat, reader);
-        return CompletableFuture.supplyAsync(() -> {
-            long start = System.nanoTime();
-            try {
-                if (!isReadShaped) requireWritesAllowed();
-                KindAdapter adapter = route.adapter();
-                return (R) adapter.execute(route.storeId(), route.kind(), op);
-            } catch (BackendException e) {
-                throw new RuntimeException("v2 execute failed for " + op.getClass().getSimpleName(), e);
-            } finally {
-                long ms = (System.nanoTime() - start) / 1_000_000;
-                // Only read-shaped ops feed the read-latency metric. Write-shaped
-                // Operation<Void> deletes would otherwise pollute that histogram.
-                if (isReadShaped) metrics.observeReadLatencyMs(ms);
+        CompletableFuture<R> result = new CompletableFuture<>();
+        synchronized (operations) {
+            if (closed) return CompletableFuture.failedFuture(new IllegalStateException("DataStore is closed"));
+            operations.put(result, null);
+        }
+        Runnable verify = () -> {
+            if ((closed && drainDeadline - System.nanoTime() <= 0L)
+                    || result.isDone() || v2Routes.routeFor(cat) != route) {
+                throw new IllegalStateException("Storage operation cancelled or store detached: " + cat.id());
             }
-        }, executor);
-    }
-
-    /**
-     * Heuristic — Operations whose name starts with a known write prefix are
-     * write-shaped. A more principled split (e.g. an interface marker on
-     * Operation subtypes) is a future cleanup; this lets the metric stay
-     * honest in the meantime.
-     * <p>
-     * Covered write-shaped op names today (across all per-Kind op families):
-     * Upsert*, Delete*, Remove*, Put*, IncrementBy*, SetIfHigher*.
-     */
-    private static boolean isReadOperation(@NotNull Operation<?> op) {
-        String n = op.getClass().getSimpleName();
-        return !(n.startsWith("Upsert")
-              || n.startsWith("Delete")
-              || n.startsWith("Remove")
-              || n.startsWith("Put")
-              || n.startsWith("IncrementBy")
-              || n.startsWith("SetIf")
-              || n.startsWith("Reassign"));
-    }
-
-    @Override
-    public <R> CompletionStage<Page<R>> query(Category<?> cat, Query<R> query) {
-        // v2 transparent dispatch: if a v2 route exists for this
-        // category AND we know how to translate the legacy Query type
-        // into a v2 Operation, dispatch through execute(). This
-        // transparently migrates every consumer of query() without
-        // touching each consumer file.
-        V2Routes.Route<?> route = v2Routes.routeFor(cat);
-        if (route != null) {
-            Operation<?> v2Op = QueryToOperationTranslator.translate(cat, query);
-            if (v2Op != null) {
-                return translateV2Result(execute(v2Op), query);
+            if (!isReadShaped && (ownershipGate != gate || !gate.allowWrites(generation))) {
+                throw new IllegalStateException("Write ownership changed before dispatch");
             }
-        }
-        // Legacy fallback: either no v2 route, or the Query type has
-        // no v2 translation yet (e.g. GetSetting, or a custom Query).
-        Backend b = router.backendFor(cat);
-        if (b == null) {
-            CompletableFuture<Page<R>> f = new CompletableFuture<>();
-            f.completeExceptionally(new IllegalArgumentException(
-                "no backend (v2 or legacy) for category " + cat.id()
-                    + " — query " + query.getClass().getSimpleName() + " cannot dispatch"));
-            return f;
-        }
-        return CompletableFuture.supplyAsync(() -> {
-            long start = System.nanoTime();
-            try {
-                return b.read(cat, query);
-            } catch (BackendException e) {
-                throw new RuntimeException("backend read failed", e);
-            } finally {
-                metrics.observeReadLatencyMs((System.nanoTime() - start) / 1_000_000);
-            }
-        }, reader);
-    }
-
-    /**
-     * Adapt the v2 execute() result into a Page<R> that the query()
-     * contract returns. v2 Operations that return Optional<R> are wrapped
-     * into a singleton or empty page; those that already return Page<R>
-     * pass through.
-     */
-    @SuppressWarnings("unchecked")
-    private <R> CompletionStage<Page<R>> translateV2Result(
-            CompletionStage<?> future, Query<R> originalQuery) {
-        return future.thenApply(raw -> {
-            if (raw instanceof Page<?> page) return (Page<R>) page;
-            if (raw instanceof Optional<?> opt) {
-                // GetSetting returns Optional<byte[]> from the v2 KV
-                // GetOp, but the legacy contract is Page<SettingRecord>.
-                // Wrap the raw bytes back into a SettingRecord using
-                // the query's scope/scopeKey/key so existing callers
-                // (PlayerToggleStoreImpl etc.) see the same shape.
-                if (originalQuery instanceof ac.grim.grimac.api.storage.query.Queries.GetSetting g) {
-                    if (opt.isEmpty()) return Page.empty();
-                    Object rawValue = opt.get();
-                    byte[] bytes = rawValue instanceof byte[] bs ? bs
-                        : rawValue instanceof org.bson.types.Binary b ? b.getData()
-                        : rawValue instanceof org.bson.BsonBinary bb ? bb.getData()
-                        : null;
-                    if (bytes == null) {
-                        throw new IllegalStateException(
-                            "unexpected SETTING value type: " + rawValue.getClass().getName());
-                    }
-                    ac.grim.grimac.api.storage.model.SettingRecord rec =
-                        new ac.grim.grimac.api.storage.model.SettingRecord(
-                            g.scope(), g.scopeKey(), g.key(), bytes, System.currentTimeMillis());
-                    return new Page<>(java.util.List.of((R) rec), null);
-                }
-                return opt.isPresent()
-                    ? new Page<>(java.util.List.of((R) opt.get()), null)
-                    : Page.empty();
-            }
-            // Shouldn't reach here if the translator is correct.
-            throw new IllegalStateException(
-                "unexpected v2 execute result type: " + raw.getClass().getName()
-                    + " for query " + originalQuery.getClass().getSimpleName());
-        });
-    }
-
-    @Override
-    public <E> CompletionStage<Void> delete(Category<E> cat, DeleteCriteria criteria) {
-        if (!ownershipGate.allowWrites()) {
-            CompletableFuture<Void> f = new CompletableFuture<>();
-            f.completeExceptionally(new IllegalStateException(
-                    "persistent writes are disabled: " + ownershipGate.closeReason()));
-            return f;
-        }
-        V2Routes.Route<?> route = v2Routes.routeFor(cat);
-        if (route != null) {
-            Operation<Void> v2Op = DeleteCriteriaTranslator.translate(cat, criteria);
-            if (v2Op != null) {
-                // If the routed adapter doesn't yet support this Op
-                // (e.g. RedisEntityAdapter.DeleteByIndexOp before secondary
-                // indexes land), fall back to the legacy Backend below.
-                // We probe synchronously inside the v2 future to avoid
-                // double-dispatching on the normal success path.
-                return execute(v2Op).handle((v, ex) -> {
-                    if (ex == null) return CompletableFuture.<Void>completedFuture(null);
-                    // Look anywhere in the cause chain for a UOE: the
-                    // adapter rethrows UOE wrapped in BackendException,
-                    // execute() further wraps that in RuntimeException,
-                    // and CompletableFuture adds CompletionException on
-                    // top — three layers between us and the original
-                    // UOE.
-                    if (findUoe(ex) != null) {
-                        return legacyDelete(cat, criteria);
-                    }
-                    CompletableFuture<Void> f = new CompletableFuture<>();
-                    f.completeExceptionally(ex);
-                    return f;
-                }).thenCompose(s -> s);
-            }
-        }
-        return legacyDelete(cat, criteria);
-    }
-
-    private <E> CompletionStage<Void> legacyDelete(Category<E> cat, DeleteCriteria criteria) {
-        if (!ownershipGate.allowWrites()) {
-            CompletableFuture<Void> f = new CompletableFuture<>();
-            f.completeExceptionally(new IllegalStateException(
-                    "persistent writes are disabled: " + ownershipGate.closeReason()));
-            return f;
-        }
-        Backend b = router.backendFor(cat);
-        if (b == null) {
-            CompletableFuture<Void> f = new CompletableFuture<>();
-            f.completeExceptionally(new IllegalArgumentException(
-                "no backend (v2 or legacy) for category " + cat.id()
-                    + " — delete cannot dispatch (criteria: " + criteria.getClass().getSimpleName() + ")"));
-            return f;
-        }
-        return CompletableFuture.runAsync(() -> {
-            try {
-                requireWritesAllowed();
-                b.delete(cat, criteria);
-            } catch (BackendException e) {
-                throw new RuntimeException("backend delete failed", e);
-            }
-        }, reader);
-    }
-
-    /**
-     * Walk the full cause chain looking for an
-     * {@link UnsupportedOperationException}. Adapters typically rethrow
-     * the UOE wrapped in a {@code BackendException} and we wrap that in a
-     * {@code RuntimeException} inside {@link #execute}, so the UOE sits
-     * 2-3 layers below the top exception the future surfaces. Returns
-     * {@code null} if the chain has no UOE; the {@code delete()} caller
-     * falls through to the unconditional-rethrow path in that case.
-     */
-    private static @Nullable UnsupportedOperationException findUoe(@NotNull Throwable t) {
-        Throwable cur = t;
-        int depth = 0;
-        while (cur != null && depth++ < 32) {
-            if (cur instanceof UnsupportedOperationException uoe) return uoe;
-            Throwable next = cur.getCause();
-            if (next == null || next == cur) return null;
-            cur = next;
-        }
-        return null;
-    }
-
-    @Override
-    public CompletionStage<DeletionReport> forgetPlayer(UUID uuid) {
-        // Run synchronously on the reader thread to avoid deadlocking
-        // the 2-thread reader pool: .join() on sub-tasks submitted to
-        // the same pool can starve. Instead, call the synchronous
-        // adapter/backend methods directly.
-        return CompletableFuture.supplyAsync(() -> {
-            try {
-                int sessions = 0, violations = 0, identities = 0;
-
-                // Count sessions
-                V2Routes.Route<?> sessionRoute = v2Routes.routeFor(Categories.SESSION);
-                if (sessionRoute != null) {
-                    Operation<?> op = QueryToOperationTranslator.translate(
-                        Categories.SESSION, Queries.listSessionsByPlayer(uuid, 100_000, null));
-                    if (op != null) {
-                        Object result = executeSync(sessionRoute, op);
-                        if (result instanceof Page<?> p) sessions = p.items().size();
-                    }
-                } else {
-                    Backend b = router.backendFor(Categories.SESSION);
-                    Page<?> p = b.read(Categories.SESSION, Queries.listSessionsByPlayer(uuid, 100_000, null));
-                    sessions = p.items().size();
-                }
-
-                // Count violations per session
-                V2Routes.Route<?> violationRoute = v2Routes.routeFor(Categories.VIOLATION);
-                // simplified: use countViolationsInSession which handles v2/legacy
-                // but call it synchronously via the route
-                if (violationRoute != null && sessions > 0) {
-                    // For v2: we'd need session list to count per-session.
-                    // Use a simpler approach: count all violations for the player
-                    // directly via the partition.
+            if (requiredLease != null) requiredLease.verify();
+        };
+        try {
+            Executor executor = isReadShaped ? reader : rings.executorForBackendOperation(route.backend(), cat, reader);
+            executor.execute(() -> {
+                R value;
+                try {
+                    long start = System.nanoTime();
                     try {
-                        Object count = executeSync(violationRoute,
-                            new EventStreamOps.CountOp(Categories.VIOLATION, "player_uuid", uuid));
-                        if (count instanceof Long l) violations = l.intValue();
-                    } catch (Exception e) {
-                        violations = 0;
+                        synchronized (operations) {
+                            // Pair route admission with awaitOperations. A removed route cannot
+                            // acquire a new running operation after its drain has completed.
+                            if (v2Routes.routeFor(cat) != route) {
+                                throw new IllegalStateException("Store detached: " + cat.id());
+                            }
+                            operations.put(result, cat);
+                        }
+                        KindAdapter adapter = route.adapter();
+                        value = WriteGuard.call(verify, () -> (R) adapter.execute(route.storeId(), route.kind(), op));
+                    } finally {
+                        // Release the route before invoking any user completion callbacks.
+                        finishOperation(result);
+                        if (isReadShaped) metrics.observeReadLatencyMs((System.nanoTime() - start) / 1_000_000L);
                     }
-                } else {
-                    Backend b = router.backendFor(Categories.VIOLATION);
-                    violations = (int) b.countViolationsInSession(uuid); // approximate
+                } catch (Throwable failure) {
+                    result.completeExceptionally(failure);
+                    return;
                 }
-
-                // Count identities
-                V2Routes.Route<?> idRoute = v2Routes.routeFor(Categories.PLAYER_IDENTITY);
-                if (idRoute != null) {
-                    Operation<?> op = new EntityOps.GetByIdOp<>(Categories.PLAYER_IDENTITY, uuid);
-                    Object result = executeSync(idRoute, op);
-                    identities = (result instanceof Optional<?> opt && opt.isPresent()) ? 1 : 0;
-                } else {
-                    Backend b = router.backendFor(Categories.PLAYER_IDENTITY);
-                    Page<?> p = b.read(Categories.PLAYER_IDENTITY, Queries.getPlayerIdentity(uuid));
-                    identities = p.items().size();
-                }
-
-                // Deletions — synchronous, no pool submission
-                deleteSync(Categories.VIOLATION, Deletes.byPlayer(uuid));
-                deleteSync(Categories.SESSION, Deletes.byPlayer(uuid));
-                deleteSync(Categories.PLAYER_IDENTITY, Deletes.byPlayer(uuid));
-                deleteSync(Categories.SETTING, Deletes.byPlayer(uuid));
-
-                return new DeletionReport(sessions, violations, 0, identities, 0);
-            } catch (Exception e) {
-                throw new RuntimeException("forgetPlayer failed", e);
-            }
-        }, reader);
-    }
-
-    @SuppressWarnings({"unchecked", "rawtypes"})
-    private Object executeSync(@NotNull V2Routes.Route<?> route, @NotNull Operation<?> op) throws BackendException {
-        if (!isReadOperation(op)) requireWritesAllowed();
-        KindAdapter adapter = route.adapter();
-        return adapter.execute(route.storeId(), route.kind(), op);
-    }
-
-    private <E> void deleteSync(@NotNull Category<E> cat, @NotNull DeleteCriteria criteria) throws BackendException {
-        requireWritesAllowed();
-        V2Routes.Route<?> route = v2Routes.routeFor(cat);
-        if (route != null) {
-            Operation<Void> v2Op = DeleteCriteriaTranslator.translate(cat, criteria);
-            if (v2Op != null) {
-                executeSync(route, v2Op);
-                return;
-            }
+                result.complete(value);
+            });
+        } catch (RuntimeException rejected) {
+            finishOperation(result);
+            result.completeExceptionally(rejected);
         }
-        Backend b = router.backendFor(cat);
-        b.delete(cat, criteria);
+        return result;
     }
 
-    private void requireWritesAllowed() {
-        if (!ownershipGate.allowWrites()) {
-            throw new IllegalStateException(
-                    "persistent writes are disabled: " + ownershipGate.closeReason());
+    private void finishOperation(CompletableFuture<?> result) {
+        synchronized (operations) {
+            operations.remove(result);
+            operations.notifyAll();
         }
+    }
+
+    /** Fail-closed read classification: only explicitly enumerated read operations bypass the ownership write gate. */
+    private static boolean isReadOperation(@NotNull Operation<?> op) {
+        return op instanceof EventStreamOps.PageOp<?>
+                || op instanceof EventStreamOps.RangeByTimeOp<?>
+                || op instanceof EventStreamOps.CountOp
+                || op instanceof EventStreamOps.CountManyOp<?>
+                || op instanceof EventStreamOps.CountDistinctOp
+                || op instanceof EntityOps.GetByIdOp<?, ?>
+                || op instanceof EntityOps.GetManyOp<?, ?>
+                || op instanceof EntityOps.FindByIndexOp<?>
+                || op instanceof EntityOps.PrefixIndexOp<?>
+                || op instanceof EntityOps.CountByIndexOp
+                || op instanceof KeyValueScopedOps.GetOp<?, ?>
+                || op instanceof KeyValueScopedOps.GetAllOp<?, ?>
+                || op instanceof KeyValueScopedOps.CountOp<?>
+                || op instanceof CounterOps.GetOp<?>
+                || op instanceof CounterOps.GetManyOp<?>;
     }
 
     @Override
-    public CompletionStage<Long> countViolationsInSession(UUID sessionId) {
-        V2Routes.Route<?> route = v2Routes.routeFor(Categories.VIOLATION);
-        if (route != null) {
-            return execute(new EventStreamOps.CountOp(
-                Categories.VIOLATION, "session_id", sessionId));
+    public @NotNull CompletionStage<DeletionReport> forgetPlayer(@NotNull UUID uuid) {
+        WriteLease lease;
+        try {
+            lease = beginWrite();
+        } catch (IllegalStateException unavailable) {
+            return CompletableFuture.failedFuture(unavailable);
         }
-        Backend b = router.backendFor(Categories.VIOLATION);
-        return CompletableFuture.supplyAsync(() -> {
-            try {
-                return b.countViolationsInSession(sessionId);
-            } catch (BackendException e) {
-                throw new RuntimeException("countViolationsInSession failed", e);
+        String player = uuid.toString();
+        CompletionStage<Long> sessions = routed(BuiltinStores.SESSIONS.countByIndex("by_player_started", uuid), 0L, lease);
+        CompletionStage<Long> violations = routed(BuiltinStores.VIOLATIONS.count("player_uuid", uuid), 0L, lease);
+        CompletionStage<Long> settings = routed(BuiltinStores.SETTINGS.count(SettingScope.PLAYER, player), 0L, lease);
+        CompletionStage<Integer> identities = routed(BuiltinStores.PLAYER_IDENTITIES.getById(uuid), Optional.empty(), lease)
+                .thenApply(identity -> identity.isPresent() ? 1 : 0);
+
+        // Route each mutation through its own writer. Never block a reader waiting for another reader.
+        return sessions.thenCombine(violations, (s, v) -> new DeletionReport(
+                        Math.toIntExact(s), Math.toIntExact(v), 0, 0, 0))
+                .thenCombine(settings, (counts, n) -> new DeletionReport(counts.sessionsDeleted(),
+                        counts.violationsDeleted(), Math.toIntExact(n), 0, 0))
+                .thenCombine(identities, (counts, n) -> new DeletionReport(counts.sessionsDeleted(),
+                        counts.violationsDeleted(), counts.settingsDeleted(), n, 0))
+                .thenCompose(report -> routed(BuiltinStores.VIOLATIONS.deleteByPartition("player_uuid", uuid), null, lease)
+                        .thenCompose(v -> routed(BuiltinStores.SESSIONS.deleteByIndex("by_player_started", uuid), null, lease))
+                        .thenCompose(v -> routed(BuiltinStores.PLAYER_IDENTITIES.deleteById(uuid), null, lease))
+                        .thenCompose(v -> routed(BuiltinStores.SETTINGS.removeAll(SettingScope.PLAYER, player), null, lease))
+                        .thenApply(v -> report));
+    }
+
+    private <R> CompletionStage<R> routed(Operation<R> op, R fallback, WriteLease lease) {
+        if (!v2Routes.contains(op.category())) return CompletableFuture.completedFuture(fallback);
+        return dispatch(op, lease);
+    }
+
+    private void requireOpen() {
+        if (closed) throw new IllegalStateException("DataStore is closed");
+    }
+
+    private WriteLease beginWrite() {
+        synchronized (blobLifecycleLock) {
+            requireOpen();
+            return new WriteLease(ownershipGate);
+        }
+    }
+
+    private final class WriteLease implements FileBlobStore.WriteCommit {
+        private final ServerOwnershipGate gate;
+        private final long generation;
+
+        private WriteLease(ServerOwnershipGate gate) {
+            this.gate = gate;
+            this.generation = gate.activeLeaseGeneration();
+            if (generation < 0L) throw new IllegalStateException("persistent writes are disabled: " + gate.closeReason());
+        }
+
+        @Override
+        public void verify() {
+            requireOpen();
+            if (ownershipGate != gate || !gate.allowWrites(generation)) {
+                throw new IllegalStateException("Write lease changed or expired");
             }
-        }, reader);
+        }
+
+        @Override
+        public void commit(@NotNull ThrowingIoAction action) throws IOException {
+            synchronized (blobLifecycleLock) {
+                verify();
+                gate.runUnderLease(generation, action::run);
+            }
+        }
+    }
+
+    public Optional<BlobStore> extensionBlobs(Runnable checkHandle) {
+        GatedBlobStore files = blobStore;
+        return files == null ? Optional.empty() : Optional.of(files.withLifetime(checkHandle));
     }
 
     @Override
-    public CompletionStage<Long> countUniqueChecksInSession(UUID sessionId) {
-        V2Routes.Route<?> route = v2Routes.routeFor(Categories.VIOLATION);
-        if (route != null) {
-            return execute(new EventStreamOps.CountDistinctOp(
-                Categories.VIOLATION, "session_id", sessionId, "check_id"));
-        }
-        Backend b = router.backendFor(Categories.VIOLATION);
-        return CompletableFuture.supplyAsync(() -> {
-            try {
-                return b.countUniqueChecksInSession(sessionId);
-            } catch (BackendException e) {
-                throw new RuntimeException("countUniqueChecksInSession failed", e);
-            }
-        }, reader);
+    public @NotNull Optional<BlobStore> blobStore() {
+        return Optional.ofNullable(blobStore);
     }
 
     @Override
-    public CompletionStage<Long> countSessionsByPlayer(UUID player) {
-        V2Routes.Route<?> route = v2Routes.routeFor(Categories.SESSION);
-        if (route != null) {
-            return execute(new EntityOps.CountByIndexOp(
-                Categories.SESSION, "by_player_started", player));
-        }
-        Backend b = router.backendFor(Categories.SESSION);
-        return CompletableFuture.supplyAsync(() -> {
-            try {
-                return b.countSessionsByPlayer(player);
-            } catch (BackendException e) {
-                throw new RuntimeException("countSessionsByPlayer failed", e);
-            }
-        }, reader);
+    public @NotNull StoreRegistry registry() {
+        return registry;
     }
 
     @Override
-    public DataStoreMetrics metrics() {
+    public @NotNull DataStoreMetrics metrics() {
         return metrics;
     }
 
@@ -549,65 +574,125 @@ public final class DataStoreImpl implements DataStore {
         return closed ? 0 : rings.awaitDrain(timeoutMs);
     }
 
-    @Override
-    public synchronized void flushAndClose(long drainTimeoutMs) {
-        if (closed) return;
-        closed = true;
-        long effective = drainTimeoutMs > 0 ? drainTimeoutMs : shutdownDrainTimeoutMs;
-        long leftover = rings.shutdown(effective);
+    /** True once {@link #flushAndClose} has started. */
+    public boolean isClosed() { return closed; }
 
-        // Shut the reader pool down BEFORE closing backends — otherwise
-        // an in-flight execute() task can race a closed backend (the
-        // adapter call would hit a closed Mongo client / SQL pool and
-        // either fail or hang). The configured drain timeout applies
-        // here too; only fall back to shutdownNow + a brief interrupt
-        // grace window after the budget is exhausted.
-        reader.shutdown();
-        try {
-            if (!reader.awaitTermination(effective, TimeUnit.MILLISECONDS)) {
-                reader.shutdownNow();
-                // Give the interrupt a moment to land. Bounded — if a
-                // task ignores interrupt we accept the leak rather than
-                // block the plugin's onDisable indefinitely.
-                if (!reader.awaitTermination(2, TimeUnit.SECONDS)) {
-                    logger.log(java.util.logging.Level.WARNING,
-                        "[grim-datastore] reader pool did not terminate after "
-                            + effective + "ms drain + 2s interrupt grace;"
-                            + " proceeding with backend close (in-flight reads may fail).");
-                }
-            }
-        } catch (InterruptedException ie) {
-            Thread.currentThread().interrupt();
-            reader.shutdownNow();
+    public synchronized void onClose(@NotNull Runnable listener) {
+        if (closed) {
+            listener.run();
+            return;
         }
-
-        for (Backend b : router.allBackends()) {
-            try {
-                b.flush();
-            } catch (BackendException e) {
-                logger.log(java.util.logging.Level.WARNING,
-                        "[grim-datastore] flush failed for backend " + b.id(), e);
-            }
-            try {
-                b.close();
-            } catch (BackendException e) {
-                logger.log(java.util.logging.Level.WARNING,
-                        "[grim-datastore] close failed for backend " + b.id(), e);
-            }
-        }
-        if (leftover > 0) {
-            logger.log(java.util.logging.Level.WARNING,
-                    "[grim-datastore] shutdown dropped " + leftover + " unwritten records total");
-        }
+        closeListeners.add(listener);
     }
 
-    /** Read-only accessor used by services (HistoryServiceImpl etc.) for routed reads. */
-    public CategoryRouter router() {
-        return router;
+    @Override
+    public synchronized void flushAndClose(long drainTimeoutMs) {
+        synchronized (blobLifecycleLock) {
+            if (closed) return;
+            drainDeadline = RingRegistry.deadline(drainTimeoutMs > 0 ? drainTimeoutMs : shutdownDrainTimeoutMs);
+            closed = true;
+        }
+        for (Runnable listener : closeListeners) {
+            try {
+                listener.run();
+            } catch (RuntimeException e) {
+                logger.log(Level.WARNING, "[grim-datastore] close listener failed", e);
+            }
+        }
+        closeListeners.clear();
+        // Backend shutdown must not overtake DDL that was admitted before close.
+        // wait releases the lifecycle monitor so a registration can finish unwinding.
+        while (!changingStores.isEmpty()) {
+            long remaining = drainDeadline - System.nanoTime();
+            if (remaining <= 0L) {
+                logger.warning("Timed out waiting for storage changes: " + changingStores);
+                break;
+            }
+            try {
+                TimeUnit.NANOSECONDS.timedWait(this, remaining);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+        long leftover = rings.shutdownBy(drainDeadline);
+        reader.shutdown();
+        RingRegistry.awaitShutdown(reader, drainDeadline);
+        // shutdownNow removes queued commands without completing their futures.
+        // Fence in-flight adapters before returning control to backend teardown.
+        List<CompletableFuture<?>> unfinished;
+        synchronized (operations) {
+            unfinished = List.copyOf(operations.keySet());
+            operations.clear();
+            operations.notifyAll();
+        }
+        for (CompletableFuture<?> result : unfinished) {
+            result.completeExceptionally(new IllegalStateException("Storage shut down before operation completed"));
+        }
+        bindings.clear();
+
+        if (leftover > 0) {
+            logger.log(Level.WARNING,
+                    "[grim-datastore] shutdown dropped " + leftover + " unwritten records total");
+        }
     }
 
     /** Reader executor for services that need to hop off the caller thread themselves. */
     public ExecutorService readerExecutor() {
         return reader;
+    }
+
+    private static boolean isSameKind(@NotNull DataKind<?, ?> a, @NotNull DataKind<?, ?> b) {
+        if (a.getClass() != b.getClass()
+                || !a.name().equals(b.name())
+                || a.eventType() != b.eventType()
+                || a.recordType() != b.recordType()) {
+            return false;
+        }
+        if (a instanceof EventStream<?, ?> ea && b instanceof EventStream<?, ?> eb) {
+            return ea.timestampField().equals(eb.timestampField())
+                    && ea.partitionFields().equals(eb.partitionFields())
+                    && ea.granularity() == eb.granularity()
+                    && ea.codec().version() == eb.codec().version()
+                    && ea.codec().shape().equals(eb.codec().shape());
+        }
+        if (a instanceof Entity<?, ?, ?> ea && b instanceof Entity<?, ?, ?> eb) {
+            return ea.idType() == eb.idType()
+                    && ea.secondaryIndexes().equals(eb.secondaryIndexes())
+                    && ea.codec().version() == eb.codec().version()
+                    && ea.codec().shape().equals(eb.codec().shape());
+        }
+        if (a instanceof KeyValueScoped<?, ?> ka && b instanceof KeyValueScoped<?, ?> kb) {
+            return ka.scopeType() == kb.scopeType() && ka.valueType() == kb.valueType();
+        }
+        if (a instanceof Counter<?> ca && b instanceof Counter<?> cb) {
+            return ca.keyType() == cb.keyType();
+        }
+        return true;
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private static <E, R, K extends DataKind<E, R>> @NotNull Category<E> createCategory(
+            @NotNull StoreId id,
+            @NotNull K kind) {
+        String catId = id.qualified();
+        if (kind instanceof EventStream es) return new EventStreamCategoryImpl<>(catId, id, es);
+        if (kind instanceof Entity en) return new EntityCategoryImpl<>(catId, id, en);
+        if (kind instanceof KeyValueScoped kv) return new KeyValueScopedCategoryImpl<>(catId, id, kv);
+        if (kind instanceof Counter ct) return new CounterCategoryImpl<>(catId, id, ct);
+        throw new IllegalArgumentException("unsupported DataKind: " + kind.getClass().getName());
+    }
+
+    private final class StoreRegistryImpl implements StoreRegistry {
+        @Override
+        public @NotNull Set<StoreId> ids() {
+            return v2Routes.storeIds();
+        }
+
+        @Override
+        public @Nullable DataKind<?, ?> kindOf(@NotNull StoreId id) {
+            V2Routes.Route<?> route = v2Routes.routeFor(id);
+            return route == null ? null : route.kind();
+        }
     }
 }

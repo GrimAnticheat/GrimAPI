@@ -2,221 +2,403 @@ package ac.grim.grimac.internal.storage.copy;
 
 import ac.grim.grimac.api.storage.backend.Backend;
 import ac.grim.grimac.api.storage.backend.BackendException;
-import ac.grim.grimac.api.storage.category.Categories;
-import ac.grim.grimac.api.storage.category.Category;
-import ac.grim.grimac.api.storage.check.CheckCatalogRow;
-import ac.grim.grimac.api.storage.model.PlayerIdentity;
-import ac.grim.grimac.api.storage.model.SessionRecord;
+import ac.grim.grimac.api.storage.backend.KindAdapter;
+import ac.grim.grimac.api.storage.backend.StorageEventHandler;
+import ac.grim.grimac.api.storage.category.BuiltinStores;
+import ac.grim.grimac.api.storage.category.EntityCategory;
+import ac.grim.grimac.api.storage.event.ViolationEvent;
+import ac.grim.grimac.api.storage.kind.Entity;
+import ac.grim.grimac.api.storage.kind.EventStream;
+import ac.grim.grimac.api.storage.model.CheckCatalogRecord;
 import ac.grim.grimac.api.storage.model.ViolationRecord;
 import ac.grim.grimac.api.storage.query.Cursor;
 import ac.grim.grimac.api.storage.query.Page;
-import ac.grim.grimac.api.storage.query.Queries;
+import ac.grim.grimac.api.storage.registry.StoreId;
+import ac.grim.grimac.internal.storage.backend.mongo.v2.MongoBackend;
+import ac.grim.grimac.internal.storage.backend.redis.v2.RedisBackend;
+import ac.grim.grimac.internal.storage.backend.redis.v2.RedisKeys;
+import ac.grim.grimac.internal.storage.core.WriteGuard;
+import ac.grim.grimac.internal.storage.util.UuidCodec;
+import com.mongodb.client.MongoDatabase;
+import com.mongodb.client.model.Projections;
+import com.mongodb.client.model.Sorts;
+import org.bson.BsonBinarySubType;
+import org.bson.Document;
+import org.bson.types.Binary;
 import org.jetbrains.annotations.ApiStatus;
 import org.jetbrains.annotations.NotNull;
+import redis.clients.jedis.Jedis;
+import redis.clients.jedis.JedisPool;
+import redis.clients.jedis.params.ScanParams;
+import redis.clients.jedis.resps.ScanResult;
 
+import javax.sql.DataSource;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
 import java.util.ArrayList;
-import java.util.Collections;
-import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
-import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.LongConsumer;
 
 /**
- * One-shot v1-to-v1 copier. Copies the check catalog, then streams SESSION +
- * VIOLATION + PLAYER_IDENTITY records from a source {@link Backend} into a
- * destination via its {@link Backend#bulkImport} escape hatch. No rings;
- * synchronous; progress is reported through {@code onBatch}.
- * <p>
- * Scans by player UUID: identity rows in the source define the set of players
- * to walk, then for each player we page sessions and (per session) page
- * violations. This matches the only {@code Query} shape the public read API
- * currently supports — there's no free-form "all rows" query.
- * <p>
- * Not idempotent against a partially-populated destination — if you aborted
- * halfway and re-run, rows previously copied reappear (sessions are upserts
- * keyed by sessionId so they dedup; violations get new autoincrement IDs per
- * insert and will duplicate). The caller is expected to start with an empty
- * destination OR accept violation duplication.
+ * One-shot cross-backend history copier on the unified V2 {@link Backend} SPI.
+ * Independently copies check catalog, verbose schemas, server startups, player
+ * identities, sessions, and violations from {@code src} into {@code dst} via V2
+ * {@link KindAdapter}s without touching ring buffers.
+ *
+ * <p>Each store is traversed independently so sessions lacking a player
+ * identity row and violations lacking a matching session row are never skipped.
  */
 @ApiStatus.Internal
 public final class BackendToBackendCopier {
+
+    // getMany uses one SQL parameter per ID. Stay below older SQLite's 999-parameter limit.
+    private static final int MAX_ID_BATCH = 500;
 
     public record Result(long sessions, long violations, long players, long elapsedMs) {}
 
     private final Backend src;
     private final Backend dst;
     private final int pageSize;
+    private final Runnable verifyWrite;
 
     public BackendToBackendCopier(@NotNull Backend src, @NotNull Backend dst) {
-        this(src, dst, 500);
+        this(src, dst, MAX_ID_BATCH);
     }
 
     public BackendToBackendCopier(@NotNull Backend src, @NotNull Backend dst, int pageSize) {
+        this(src, dst, pageSize, () -> {});
+    }
+
+    public BackendToBackendCopier(@NotNull Backend src, @NotNull Backend dst, @NotNull Runnable verifyWrite) {
+        this(src, dst, MAX_ID_BATCH, verifyWrite);
+    }
+
+    private BackendToBackendCopier(Backend src, Backend dst, int pageSize, Runnable verifyWrite) {
+        this.verifyWrite = verifyWrite;
         if (src == dst) throw new IllegalArgumentException("source and destination cannot be the same backend");
         this.src = src;
         this.dst = dst;
-        this.pageSize = Math.max(50, pageSize);
+        if (pageSize < 1) throw new IllegalArgumentException("pageSize must be positive");
+        this.pageSize = pageSize;
     }
 
-    /**
-     * Run a full copy. {@code onBatch} fires after each flushed batch with the
-     * running total of violations copied so callers can paint progress lines.
-     */
+    /** The destination history must be offline. Never merge independently allocated check IDs or append twice. */
     public Result run(LongConsumer onBatch) throws BackendException {
+        return WriteGuard.call(verifyWrite, () -> copy(onBatch));
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private Result copy(LongConsumer onBatch) throws BackendException {
+        if (RedisBackend.ID.equals(src.id())) {
+            throw new BackendException("Redis does not support enumerating entity stores for history copy");
+        }
+        if (!MongoBackend.ID.equals(src.id()) && src.unwrap(DataSource.class).isEmpty()) {
+            throw new BackendException("Unsupported history copy source: " + src.id());
+        }
         long start = System.currentTimeMillis();
-        copyCheckCatalog();
-        // Enumerate source players. The read API doesn't expose "list all identities"
-        // today; we derive the player set from sessions (one per player-scoped
-        // session listing) as a reasonable proxy. Sessions without an identity row
-        // are still copied; identity rows without sessions won't migrate — an
-        // accepted limitation documented in the copier's javadoc.
-        Set<UUID> players = collectPlayersBySessionWalk();
+        KindAdapter<Entity<?, ?, ?>> srcEntity = (KindAdapter) src.adapterFor(BuiltinStores.SESSIONS.kind())
+                .orElseThrow(() -> new BackendException("source backend lacks Entity adapter"));
+        KindAdapter<EventStream<?, ?>> srcStream = (KindAdapter) src.adapterFor(BuiltinStores.VIOLATIONS.kind())
+                .orElseThrow(() -> new BackendException("source backend lacks EventStream adapter"));
+        KindAdapter<Entity<?, ?, ?>> dstEntity = (KindAdapter) dst.adapterFor(BuiltinStores.SESSIONS.kind())
+                .orElseThrow(() -> new BackendException("destination backend lacks Entity adapter"));
+        KindAdapter<EventStream<?, ?>> dstStream = (KindAdapter) dst.adapterFor(BuiltinStores.VIOLATIONS.kind())
+                .orElseThrow(() -> new BackendException("destination backend lacks EventStream adapter"));
 
-        List<PlayerIdentity> identities = new ArrayList<>(players.size());
-        for (UUID u : players) {
-            Page<PlayerIdentity> p = src.read(Categories.PLAYER_IDENTITY, Queries.getPlayerIdentity(u));
-            if (!p.items().isEmpty()) identities.add(p.items().get(0));
+        // A catalog upsert preserves the existing ID. It cannot repair references in
+        // imported violations, startup manifests or verbose schemas. Check both sides
+        // before even creating destination tables, and copy the exact snapshot checked.
+        Map<String, CheckCatalogRecord> catalog = new HashMap<>();
+        Set<Integer> ids = new HashSet<>();
+        readEntities(src, srcEntity, BuiltinStores.CHECK_CATALOG_ID, BuiltinStores.CHECK_CATALOG, row -> {
+            if (catalog.put(row.stableKey(), row) != null || !ids.add(row.checkId())) {
+                throw new BackendException("Source check catalog contains ambiguous check IDs");
+            }
+        });
+        if (RedisBackend.ID.equals(dst.id())) {
+            RedisDestination.check(dst, catalog);
+        } else {
+            if (hasRows(dst, BuiltinStores.VIOLATIONS_ID)) throw nonEmptyDestination();
+            readEntities(dst, dstEntity, BuiltinStores.CHECK_CATALOG_ID, BuiltinStores.CHECK_CATALOG,
+                    row -> checkMapping(catalog, row.stableKey(), row.checkId()));
         }
-        if (!identities.isEmpty()) dst.bulkImport(Categories.PLAYER_IDENTITY, identities);
 
-        long copiedSessions = 0;
-        long copiedViolations = 0;
-        List<SessionRecord> sessionBatch = new ArrayList<>(pageSize);
-        List<ViolationRecord> violationBatch = new ArrayList<>(pageSize);
+        verifyWrite.run();
+        dstEntity.ensureStore(BuiltinStores.CHECK_CATALOG_ID, BuiltinStores.CHECK_CATALOG.kind());
+        for (CheckCatalogRecord row : catalog.values()) {
+            verifyWrite.run();
+            dstEntity.execute(BuiltinStores.CHECK_CATALOG_ID, BuiltinStores.CHECK_CATALOG.kind(),
+                    BuiltinStores.CHECK_CATALOG.upsert(row));
+        }
+        copyEntityStore(srcEntity, dstEntity, BuiltinStores.VERBOSE_SCHEMAS_ID, BuiltinStores.VERBOSE_SCHEMAS);
+        copyEntityStore(srcEntity, dstEntity, BuiltinStores.SERVER_STARTUPS_ID, BuiltinStores.SERVER_STARTUPS);
+        long copiedPlayers = copyEntityStore(
+                srcEntity, dstEntity, BuiltinStores.PLAYER_IDENTITIES_ID, BuiltinStores.PLAYER_IDENTITIES);
+        long copiedSessions = copyEntityStore(
+                srcEntity, dstEntity, BuiltinStores.SESSIONS_ID, BuiltinStores.SESSIONS);
 
-        for (UUID player : players) {
-            Cursor sCursor = null;
-            while (true) {
-                Page<SessionRecord> sp = src.read(Categories.SESSION,
-                        Queries.listSessionsByPlayer(player, pageSize, sCursor));
-                for (SessionRecord s : sp.items()) {
-                    sessionBatch.add(s);
-                    if (sessionBatch.size() >= pageSize) {
-                        dst.bulkImport(Categories.SESSION, sessionBatch);
-                        copiedSessions += sessionBatch.size();
-                        sessionBatch.clear();
-                    }
-                    // Per-session violation sweep.
-                    Cursor vCursor = null;
-                    while (true) {
-                        Page<ViolationRecord> vp = src.read(Categories.VIOLATION,
-                                Queries.listViolationsInSession(s.sessionId(), pageSize, vCursor));
-                        for (ViolationRecord v : vp.items()) {
-                            violationBatch.add(v);
-                            if (violationBatch.size() >= pageSize) {
-                                dst.bulkImport(Categories.VIOLATION, violationBatch);
-                                copiedViolations += violationBatch.size();
-                                violationBatch.clear();
-                                onBatch.accept(copiedViolations);
-                            }
+        verifyWrite.run();
+        dstStream.ensureStore(BuiltinStores.VIOLATIONS_ID, BuiltinStores.VIOLATIONS.kind());
+        long copiedViolations = copyViolations(srcStream, dstStream, onBatch);
+        verifyWrite.run();
+        return new Result(copiedSessions, copiedViolations, copiedPlayers, System.currentTimeMillis() - start);
+    }
+
+    private static void checkMapping(Map<String, CheckCatalogRecord> source, String stableKey, int checkId)
+            throws BackendException {
+        CheckCatalogRecord row = source.get(stableKey);
+        if (row == null || row.checkId() != checkId) {
+            throw new BackendException("Incompatible check catalog for " + stableKey
+                    + " (destination ID " + checkId + "). Use a fresh destination.");
+        }
+    }
+
+    private static BackendException nonEmptyDestination() {
+        return new BackendException("Destination already contains violations. Copy cannot resume safely. "
+                + "Verify the previous transfer or use a fresh destination.");
+    }
+
+    private <ID, R> long copyEntityStore(
+            KindAdapter<Entity<?, ?, ?>> srcEntity,
+            KindAdapter<Entity<?, ?, ?>> dstEntity,
+            StoreId storeId,
+            EntityCategory<ID, ?, R> category) throws BackendException {
+        verifyWrite.run();
+        dstEntity.ensureStore(storeId, category.kind());
+        return readEntities(src, srcEntity, storeId, category, row -> {
+            verifyWrite.run();
+            dstEntity.execute(storeId, category.kind(), category.upsert(row));
+        });
+    }
+
+    @FunctionalInterface
+    private interface RowConsumer<R> {
+        void accept(R row) throws BackendException;
+    }
+
+    private <ID, R> long readEntities(Backend backend, KindAdapter<Entity<?, ?, ?>> adapter, StoreId storeId,
+                                     EntityCategory<ID, ?, R> category, RowConsumer<R> consumer) throws BackendException {
+        Entity<ID, ?, R> kind = category.kind();
+        String table = storeId.physicalName();
+        int limit = Math.min(pageSize, MAX_ID_BATCH);
+        long count = 0;
+        Object after = null;
+        boolean mongo = MongoBackend.ID.equals(backend.id());
+        while (true) {
+            verifyWrite.run();
+            List<Object> keys = mongo ? MongoHistory.ids(backend, table, after, limit)
+                    : sqlIds(backend, table, kind.codec().shape().idField(), after, limit);
+            if (keys.isEmpty()) return count;
+            List<ID> ids = new ArrayList<>(keys.size());
+            for (Object key : keys) ids.add(parseId(mongo ? MongoHistory.binaryId(key) : key, kind.idType(), table));
+            List<R> rows = adapter.execute(storeId, kind, category.getMany(ids));
+            Set<ID> expected = new HashSet<>(ids);
+            for (R row : rows) {
+                if (!expected.remove(kind.idOf().apply(row))) throw new BackendException("Unexpected ID in " + table);
+            }
+            if (!expected.isEmpty() || rows.size() != ids.size()) {
+                throw new BackendException("Missing or incompatible IDs in " + table + ". Check the schema and stop writes.");
+            }
+            for (R row : rows) consumer.accept(row);
+            count += rows.size();
+            if (keys.size() < limit) return count;
+            after = keys.get(keys.size() - 1);
+        }
+    }
+
+    private long copyViolations(
+            KindAdapter<EventStream<?, ?>> srcStream,
+            KindAdapter<EventStream<?, ?>> dstStream,
+            LongConsumer onBatch) throws BackendException {
+        if (!hasRows(src, BuiltinStores.VIOLATIONS_ID)) return 0L;
+
+        StorageEventHandler<ViolationEvent> dstWriter = dstStream.writeHandler(
+                BuiltinStores.VIOLATIONS_ID, BuiltinStores.VIOLATIONS.kind(), BuiltinStores.VIOLATIONS);
+        ViolationEvent slot = new ViolationEvent();
+        long copied = 0L;
+        Cursor cursor = null;
+        while (true) {
+            verifyWrite.run();
+            Page<ViolationRecord> page = srcStream.execute(
+                    BuiltinStores.VIOLATIONS_ID,
+                    BuiltinStores.VIOLATIONS.kind(),
+                    BuiltinStores.VIOLATIONS.rangeByTime(Long.MIN_VALUE, Long.MAX_VALUE, cursor, pageSize));
+            int lastIdx = page.items().size() - 1;
+            for (int i = 0; i <= lastIdx; i++) {
+                ViolationRecord v = page.items().get(i);
+                slot.reset();
+                slot.id(v.id())
+                        .sessionId(v.sessionId())
+                        .playerUuid(v.playerUuid())
+                        .checkId(v.checkId())
+                        .vl(v.vl())
+                        .occurredEpochMs(v.occurredEpochMs())
+                        .verboseData(v.verboseData())
+                        .verboseFormat(v.verboseFormat());
+                verifyWrite.run();
+                dstWriter.onEvent(slot, copied, i == lastIdx);
+                copied++;
+                if (copied % pageSize == 0) onBatch.accept(copied);
+            }
+            cursor = page.nextCursor();
+            if (cursor == null) break;
+        }
+        if (copied > 0 && copied % pageSize != 0) onBatch.accept(copied);
+        return copied;
+    }
+
+    // Keyset paging releases the source connection before getMany or destination I/O.
+    private static List<Object> sqlIds(Backend backend, String table, String column, Object after, int limit)
+            throws BackendException {
+        String sql = "SELECT " + column + " FROM " + table + (after == null ? "" : " WHERE " + column + " > ?")
+                + " ORDER BY " + column + " LIMIT " + limit;
+        try (Connection c = dataSource(backend).getConnection()) {
+            if (after == null && !tableExists(c, table)) return List.of();
+            try (PreparedStatement ps = c.prepareStatement(sql)) {
+                if (after != null) ps.setObject(1, after);
+                try (ResultSet rs = ps.executeQuery()) {
+                    List<Object> ids = new ArrayList<>();
+                    while (rs.next()) ids.add(rs.getObject(1));
+                    return ids;
+                }
+            }
+        } catch (SQLException e) {
+            throw new BackendException("Failed to enumerate " + table + " IDs", e);
+        }
+    }
+
+    private static boolean hasRows(Backend backend, StoreId store) throws BackendException {
+        String table = store.physicalName();
+        if (MongoBackend.ID.equals(backend.id())) return MongoHistory.hasRows(backend, table);
+        try (Connection c = dataSource(backend).getConnection()) {
+            if (!tableExists(c, table)) return false;
+            try (Statement s = c.createStatement(); ResultSet rs = s.executeQuery("SELECT 1 FROM " + table + " LIMIT 1")) {
+                return rs.next();
+            }
+        } catch (SQLException e) {
+            throw new BackendException("Failed to inspect " + table, e);
+        }
+    }
+
+    private static DataSource dataSource(Backend backend) throws BackendException {
+        return backend.unwrap(DataSource.class)
+                .orElseThrow(() -> new BackendException("Unsupported history copy backend: " + backend.id()));
+    }
+
+    /** Keep optional BSON and MongoDB types out of the SQL copier class. */
+    private static final class MongoHistory {
+        static MongoDatabase database(Backend backend) throws BackendException {
+            return backend.unwrap(MongoDatabase.class)
+                    .orElseThrow(() -> new BackendException("MongoDB unavailable for history copy"));
+        }
+
+        static boolean hasRows(Backend backend, String table) throws BackendException {
+            return database(backend).getCollection(table).find().projection(Projections.include("_id")).first() != null;
+        }
+
+        static List<Object> ids(Backend backend, String table, Object after, int limit) throws BackendException {
+            // $expr compares across BSON types. A type-bracketed $gt can silently skip legacy IDs.
+            Document filter = after == null ? new Document() : new Document("$expr",
+                    new Document("$gt", List.of("$_id", new Document("$literal", after))));
+            return database(backend).getCollection(table).find(filter).sort(Sorts.ascending("_id"))
+                    .projection(Projections.include("_id")).limit(limit).map(d -> d.get("_id")).into(new ArrayList<>());
+        }
+
+        static Object binaryId(Object value) {
+            return value instanceof Binary binary && binary.getType() == BsonBinarySubType.UUID_STANDARD.getValue()
+                    ? binary.getData() : value;
+        }
+    }
+
+    /** Old Redis histories may have event hashes without a time index. */
+    private static final class RedisDestination {
+        static void check(Backend backend, Map<String, CheckCatalogRecord> source) throws BackendException {
+            if (!(backend instanceof RedisBackend redis)) throw new BackendException("Unknown Redis key prefix");
+            String checks = redis.keyPrefix() + BuiltinStores.CHECK_CATALOG_ID.physicalName() + ":";
+            String violations = redis.keyPrefix() + BuiltinStores.VIOLATIONS_ID.physicalName() + ":";
+            JedisPool pool = redis.unwrap(JedisPool.class)
+                    .orElseThrow(() -> new BackendException("Redis unavailable for history copy"));
+            try (Jedis jedis = pool.getResource()) {
+                ScanParams params = new ScanParams().match(RedisKeys.escapeGlob(redis.keyPrefix()) + "*").count(MAX_ID_BATCH);
+                String cursor = ScanParams.SCAN_POINTER_START;
+                do {
+                    ScanResult<String> page = jedis.scan(cursor, params);
+                    cursor = page.getCursor();
+                    for (String key : page.getResult()) {
+                        if (key.startsWith(violations)) throw nonEmptyDestination();
+                        if (!key.startsWith(checks) || key.startsWith(checks + "__idx:")) continue;
+                        List<String> row = jedis.hmget(key, "stable_key", "check_id");
+                        if (!key.substring(checks.length()).equals(row.get(0))) {
+                            throw new BackendException("Incompatible Redis check catalog key. Use a fresh destination.");
                         }
-                        vCursor = vp.nextCursor();
-                        if (vCursor == null) break;
+                        checkMapping(source, row.get(0), Integer.parseInt(row.get(1)));
                     }
-                }
-                sCursor = sp.nextCursor();
-                if (sCursor == null) break;
+                } while (!ScanParams.SCAN_POINTER_START.equals(cursor));
+            } catch (RuntimeException e) {
+                throw new BackendException("Cannot verify Redis destination. Use a fresh destination.", e);
             }
         }
-        if (!sessionBatch.isEmpty()) {
-            dst.bulkImport(Categories.SESSION, sessionBatch);
-            copiedSessions += sessionBatch.size();
-        }
-        if (!violationBatch.isEmpty()) {
-            dst.bulkImport(Categories.VIOLATION, violationBatch);
-            copiedViolations += violationBatch.size();
-            onBatch.accept(copiedViolations);
-        }
-        return new Result(copiedSessions, copiedViolations, identities.size(),
-                System.currentTimeMillis() - start);
     }
 
-    private void copyCheckCatalog() throws BackendException {
-        for (CheckCatalogRow row : src.checkCatalog().loadAll()) {
-            dst.checkCatalog().upsert(row);
+    private static boolean tableExists(Connection c, String table) throws SQLException {
+        try (ResultSet rs = c.getMetaData().getTables(c.getCatalog(), c.getSchema(), table, new String[]{"TABLE"})) {
+            while (rs.next()) if (table.equalsIgnoreCase(rs.getString("TABLE_NAME"))) return true;
+            return false;
         }
+    }
+
+    private static <ID> ID parseId(Object raw, Class<ID> idType, String table) throws BackendException {
+        if (idType.isInstance(raw)) return idType.cast(raw);
+        if (idType == UUID.class && raw instanceof byte[] bytes && bytes.length == 16) {
+            return idType.cast(UuidCodec.fromBytes(bytes));
+        }
+        throw new BackendException("Malformed or legacy ID in " + table + ". Upgrade the schema before copying.");
     }
 
     /**
-     * Enumerates distinct player UUIDs known to the source backend. The public
-     * read API intentionally has no free-form "scan all identities" query, so
-     * we reach into per-backend escape hatches for the ones we ship:
-     * {@link ac.grim.grimac.internal.storage.backend.sqlite.SqliteBackend}
-     * answers via a direct JDBC {@code SELECT uuid FROM grim_players};
-     * {@link ac.grim.grimac.internal.storage.backend.memory.InMemoryBackend}
-     * exposes a {@code knownPlayerUuids()} helper.
-     * <p>
-     * The underlying assumption is that PLAYER_IDENTITY is the source of truth
-     * for "who to copy" — {@code PlayerIdentityService.observe} writes a row
-     * on join, so any active player shows up here. A backend that doesn't
-     * guarantee that would need a different enumeration strategy bolted on
-     * here or a new public query shape.
-     */
-    private Set<UUID> collectPlayersBySessionWalk() throws BackendException {
-        Set<UUID> out = new LinkedHashSet<>();
-        if (src instanceof ac.grim.grimac.internal.storage.backend.sqlite.SqliteBackend sq) {
-            try (java.sql.Connection c = java.sql.DriverManager.getConnection(sq.jdbcUrl());
-                 java.sql.Statement s = c.createStatement();
-                 java.sql.ResultSet rs = s.executeQuery("SELECT uuid FROM " + sq.tableNames().players())) {
-                while (rs.next()) {
-                    byte[] bytes = rs.getBytes(1);
-                    if (bytes != null && bytes.length == 16) {
-                        java.nio.ByteBuffer bb = java.nio.ByteBuffer.wrap(bytes);
-                        out.add(new UUID(bb.getLong(), bb.getLong()));
-                    }
-                }
-            } catch (java.sql.SQLException e) {
-                throw new BackendException("failed to enumerate source players", e);
-            }
-            return out;
-        }
-        if (src instanceof ac.grim.grimac.internal.storage.backend.memory.InMemoryBackend mem) {
-            out.addAll(mem.knownPlayerUuids());
-            return out;
-        }
-        throw new BackendException("backend " + src.id() + " does not expose a player-enumeration hatch; cannot use as copy source");
-    }
-
-    /**
-     * Idempotent drop of the source backend's data after a successful copy.
-     * SQLite gets a DELETE sweep on the v1 tables (copier's implicit
-     * contract is "after --delete, the source is empty for v1"). Other
-     * backends throw — MySQL/Postgres implementations can override when they
-     * land.
+     * Wipes copied history stores on the source backend via V2 {@code dropStore}
+     * + {@code ensureStore}. Callers MUST ensure the source backend is quiescent
+     * (no active writers) before running {@link #run} + {@code dropSource()}, or
+     * writes arriving after {@link #run} finishes will be lost.
      */
     public void dropSource() throws BackendException {
-        if (src instanceof ac.grim.grimac.internal.storage.backend.sqlite.SqliteBackend sq) {
-            synchronized (sq.writeMutexForCopier()) {
-                java.sql.Connection conn = sq.writeConnection();
-                if (conn == null) throw new BackendException("source backend not initialised");
-                boolean wasAutoCommit = true;
-                try {
-                    wasAutoCommit = conn.getAutoCommit();
-                    if (wasAutoCommit) conn.setAutoCommit(false);
-                    try (java.sql.Statement s = conn.createStatement()) {
-                        ac.grim.grimac.api.storage.config.TableNames t = sq.tableNames();
-                        s.executeUpdate("DELETE FROM " + t.violations());
-                        s.executeUpdate("DELETE FROM " + t.sessions());
-                        s.executeUpdate("DELETE FROM " + t.players());
-                    }
-                    conn.commit();
-                } catch (java.sql.SQLException e) {
-                    try { conn.rollback(); } catch (java.sql.SQLException ignore) {}
-                    throw new BackendException("failed to drop source data", e);
-                } finally {
-                    try { if (wasAutoCommit) conn.setAutoCommit(true); }
-                    catch (java.sql.SQLException ignore) {}
-                }
-            }
-            return;
-        }
-        if (src instanceof ac.grim.grimac.internal.storage.backend.memory.InMemoryBackend mem) {
-            mem.wipeAllForCopier();
-            return;
-        }
-        throw new BackendException("backend " + src.id() + " does not support in-place wipe from the copier");
+        WriteGuard.run(verifyWrite, this::dropSourceStores);
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private void dropSourceStores() throws BackendException {
+        KindAdapter<EventStream<?, ?>> srcStream = (KindAdapter) src.adapterFor(BuiltinStores.VIOLATIONS.kind())
+                .orElseThrow(() -> new BackendException("source backend lacks EventStream adapter"));
+        KindAdapter<Entity<?, ?, ?>> srcEntity = (KindAdapter) src.adapterFor(BuiltinStores.SESSIONS.kind())
+                .orElseThrow(() -> new BackendException("source backend lacks Entity adapter"));
+
+        verifyWrite.run();
+        srcStream.dropStore(BuiltinStores.VIOLATIONS_ID, BuiltinStores.VIOLATIONS.kind());
+        verifyWrite.run();
+        srcStream.ensureStore(BuiltinStores.VIOLATIONS_ID, BuiltinStores.VIOLATIONS.kind());
+        verifyWrite.run();
+        srcEntity.dropStore(BuiltinStores.SESSIONS_ID, BuiltinStores.SESSIONS.kind());
+        verifyWrite.run();
+        srcEntity.ensureStore(BuiltinStores.SESSIONS_ID, BuiltinStores.SESSIONS.kind());
+        verifyWrite.run();
+        srcEntity.dropStore(BuiltinStores.PLAYER_IDENTITIES_ID, BuiltinStores.PLAYER_IDENTITIES.kind());
+        verifyWrite.run();
+        srcEntity.ensureStore(BuiltinStores.PLAYER_IDENTITIES_ID, BuiltinStores.PLAYER_IDENTITIES.kind());
+        verifyWrite.run();
+        srcEntity.dropStore(BuiltinStores.SERVER_STARTUPS_ID, BuiltinStores.SERVER_STARTUPS.kind());
+        verifyWrite.run();
+        srcEntity.ensureStore(BuiltinStores.SERVER_STARTUPS_ID, BuiltinStores.SERVER_STARTUPS.kind());
+        verifyWrite.run();
+        srcEntity.dropStore(BuiltinStores.VERBOSE_SCHEMAS_ID, BuiltinStores.VERBOSE_SCHEMAS.kind());
+        verifyWrite.run();
+        srcEntity.ensureStore(BuiltinStores.VERBOSE_SCHEMAS_ID, BuiltinStores.VERBOSE_SCHEMAS.kind());
     }
 }

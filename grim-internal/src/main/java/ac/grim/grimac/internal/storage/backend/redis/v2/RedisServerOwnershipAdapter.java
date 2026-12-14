@@ -7,6 +7,7 @@ import ac.grim.grimac.api.storage.instance.ServerOwnershipAdapter;
 import ac.grim.grimac.api.storage.instance.ServerOwnershipMetadata;
 import ac.grim.grimac.api.storage.instance.ServerOwnershipSnapshot;
 import ac.grim.grimac.api.storage.registry.StoreId;
+import ac.grim.grimac.internal.storage.core.WriteGuard;
 import org.jetbrains.annotations.ApiStatus;
 import org.jetbrains.annotations.NotNull;
 import redis.clients.jedis.JedisPool;
@@ -24,10 +25,15 @@ import java.util.logging.Logger;
 @ApiStatus.Internal
 public final class RedisServerOwnershipAdapter implements ServerOwnershipAdapter {
 
-    private static final String CLAIM_SCRIPT = """
-        local previous = redis.call('HGETALL', KEYS[1])
+    // Redis before 7 requires effects replication when a script writes after TIME.
+    private static final String DB_CLOCK = """
+        if redis.replicate_commands then redis.replicate_commands() end
         local clock = redis.call('TIME')
         local now = tonumber(clock[1]) * 1000 + math.floor(tonumber(clock[2]) / 1000)
+        """;
+
+    private static final String CLAIM_SCRIPT = DB_CLOCK + """
+        local previous = redis.call('HGETALL', KEYS[1])
         local expires = now + tonumber(ARGV[4])
         local closed = redis.call('HGET', KEYS[1], 'closed_at_ms')
         local oldExpires = tonumber(redis.call('HGET', KEYS[1], 'lease_expires_at_ms') or '0')
@@ -52,20 +58,20 @@ public final class RedisServerOwnershipAdapter implements ServerOwnershipAdapter
         return {0, tostring(now), tostring(expires), previous}
         """;
 
-    private static final String RENEW_SCRIPT = """
+    private static final String RENEW_SCRIPT = DB_CLOCK + """
         local owner = redis.call('HGET', KEYS[1], 'owner_startup_id')
         local fence = redis.call('HGET', KEYS[1], 'fence')
         local closed = tonumber(redis.call('HGET', KEYS[1], 'closed_at_ms') or '0')
         local expires = tonumber(redis.call('HGET', KEYS[1], 'lease_expires_at_ms') or '0')
-        if owner == ARGV[1] and fence == ARGV[2] and closed == 0 and expires > tonumber(ARGV[3]) then
+        if owner == ARGV[1] and fence == ARGV[2] and closed == 0 and expires > now then
           redis.call('HSET', KEYS[1],
-            'lease_expires_at_ms', ARGV[4],
-            'last_renewed_at_ms', ARGV[3],
+            'lease_expires_at_ms', tostring(now + tonumber(ARGV[3])),
+            'last_renewed_at_ms', tostring(now),
             'closed_at_ms', '0')
           redis.call('HDEL', KEYS[1], 'close_reason')
-          return 1
+          return {1, tostring(now)}
         end
-        return 0
+        return {0, tostring(now)}
         """;
 
     private static final String CLOSE_SCRIPT = """
@@ -124,6 +130,7 @@ public final class RedisServerOwnershipAdapter implements ServerOwnershipAdapter
         try {
             Object result;
             try (var j = pool.getResource()) {
+                WriteGuard.verify();
                 result = j.eval(CLAIM_SCRIPT,
                         List.of(key(id, persistentId)),
                         List.of(
@@ -167,17 +174,18 @@ public final class RedisServerOwnershipAdapter implements ServerOwnershipAdapter
             @NotNull UUID fence,
             long ttlMs) throws BackendException {
         try {
-            long now = dbNowEpochMs();
-            long expires = now + ttlMs;
             Object result;
             try (var j = pool.getResource()) {
+                WriteGuard.verify();
                 result = j.eval(RENEW_SCRIPT,
                         List.of(key(id, persistentId)),
                         List.of(startupId.toString(), fence.toString(),
-                                Long.toString(now), Long.toString(expires)));
+                                Long.toString(ttlMs)));
             }
-            if (number(result) == 1L) {
-                return OwnershipRenewResult.renewed(persistentId, startupId, fence, now, expires);
+            List<?> reply = (List<?>) result;
+            long now = number(reply.get(1));
+            if (number(reply.get(0)) == 1L) {
+                return OwnershipRenewResult.renewed(persistentId, startupId, fence, now, now + ttlMs);
             }
             return OwnershipRenewResult.lost(persistentId, startupId, fence, now);
         } catch (RuntimeException e) {
@@ -196,6 +204,7 @@ public final class RedisServerOwnershipAdapter implements ServerOwnershipAdapter
             long now = dbNowEpochMs();
             Object result;
             try (var j = pool.getResource()) {
+                WriteGuard.verify();
                 result = j.eval(CLOSE_SCRIPT,
                         List.of(key(id, persistentId)),
                         List.of(startupId.toString(), fence.toString(), Long.toString(now), reason));
@@ -220,7 +229,7 @@ public final class RedisServerOwnershipAdapter implements ServerOwnershipAdapter
     }
 
     private @NotNull String key(@NotNull StoreId id, @NotNull UUID persistentId) {
-        return keyPrefix + id.name() + ":" + persistentId;
+        return keyPrefix + id.physicalName() + ":" + persistentId;
     }
 
     private static @NotNull ServerOwnershipSnapshot snapshot(@NotNull Map<String, String> h) {
