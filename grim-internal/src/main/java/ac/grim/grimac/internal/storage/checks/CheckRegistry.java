@@ -8,6 +8,7 @@ import org.jetbrains.annotations.Nullable;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Function;
 
@@ -30,6 +31,13 @@ import java.util.function.Function;
 public final class CheckRegistry {
 
     private final CheckCatalogPersistence persistence;
+
+    /** Await this snapshot on an administrative worker before reading the backing catalog. */
+    public CompletableFuture<Void> pendingWrites() {
+        return persistence instanceof DataStoreCheckCatalogPersistence routed
+                ? routed.pendingWrites() : CompletableFuture.completedFuture(null);
+    }
+
     private final Map<String, CheckCatalogRow> byStableKey = new ConcurrentHashMap<>();
     private final Map<Integer, CheckCatalogRow> byId = new ConcurrentHashMap<>();
     /**

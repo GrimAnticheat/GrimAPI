@@ -20,6 +20,8 @@ import ac.grim.grimac.internal.storage.codec.bson.BsonBinaries;
 import ac.grim.grimac.internal.storage.codec.bson.BsonCodec;
 import ac.grim.grimac.internal.storage.codec.bson.BsonCodecImpl;
 import ac.grim.grimac.internal.storage.codec.bson.BsonCodecs;
+import ac.grim.grimac.internal.storage.core.WriteGuard;
+import ac.grim.grimac.internal.storage.retention.DeleteOlderThanOp;
 import com.mongodb.client.MongoCollection;
 import com.mongodb.client.MongoDatabase;
 import com.mongodb.client.model.Filters;
@@ -155,19 +157,24 @@ public final class MongoEntityAdapter implements KindAdapter<Entity<?, ?, ?>> {
 
     @Override
     public void ensureStore(@NotNull StoreId id, @NotNull Entity<?, ?, ?> kind) throws BackendException {
-        String coll = id.name();
+        String coll = id.physicalName();
         try {
             if (!collectionExists(coll)) {
+                new MongoV6Migration(db, coll).requireFresh();
                 try {
+                    WriteGuard.verify();
                     db.createCollection(coll);
                 } catch (com.mongodb.MongoCommandException mce) {
                     if (mce.getErrorCode() != NAMESPACE_EXISTS) throw mce;
                 }
             }
             MongoCollection<Document> c = db.getCollection(coll);
+            MongoCoveringIndexes existing = MongoCoveringIndexes.read(c, logger);
             for (IndexSpec spec : kind.secondaryIndexes()) {
-                createIndexIgnoringConflict(c, buildIndex(spec),
-                    new IndexOptions().unique(spec.unique()).name(spec.name()));
+                if (!existing.covered(spec.name(), spec.fields(), spec.unique())) {
+                    createIndexIgnoringConflict(c, buildIndex(spec),
+                        new IndexOptions().unique(spec.unique()).name(spec.name()));
+                }
                 if (spec.caseInsensitivePrefix()) {
                     // Companion lowercased-prefix index. Application is responsible
                     // for writing both the original + _lower variant; the codec
@@ -187,7 +194,8 @@ public final class MongoEntityAdapter implements KindAdapter<Entity<?, ?, ?>> {
     @Override
     public void dropStore(@NotNull StoreId id, @NotNull Entity<?, ?, ?> kind) throws BackendException {
         try {
-            db.getCollection(id.name()).drop();
+            WriteGuard.verify();
+            db.getCollection(id.physicalName()).drop();
             docCollections.remove(id.qualified());
             rawCollections.remove(id.qualified());
         } catch (RuntimeException e) {
@@ -219,6 +227,7 @@ public final class MongoEntityAdapter implements KindAdapter<Entity<?, ?, ?>> {
             if (op instanceof EntityOps.SetIfSentinelOp s)   return (R) Long.valueOf(setIfSentinel(id, kind, s));
             if (op instanceof EntityOps.DeleteByIdOp d)    { deleteById(id, d); return null; }
             if (op instanceof EntityOps.DeleteByIndexOp d) { deleteByIndex(id, kind, d); return null; }
+            if (op instanceof DeleteOlderThanOp d)           return (R) Long.valueOf(deleteOlderThan(id, d));
             throw new UnsupportedOperationException(
                 "MongoEntityAdapter does not handle " + op.getClass().getName());
         } catch (RuntimeException e) {
@@ -267,6 +276,7 @@ public final class MongoEntityAdapter implements KindAdapter<Entity<?, ?, ?>> {
                                               @NotNull Bson keys,
                                               @NotNull IndexOptions opts) {
         try {
+            WriteGuard.verify();
             c.createIndex(keys, opts);
         } catch (com.mongodb.MongoCommandException mce) {
             if (mce.getErrorCode() == INDEX_OPTIONS_CONFLICT) {
@@ -385,6 +395,7 @@ public final class MongoEntityAdapter implements KindAdapter<Entity<?, ?, ?>> {
                 writer.close();
             }
             RawBsonDocument encoded = pool.snapshot();
+            WriteGuard.verify();
             coll.updateOne(
                 Filters.eq("_id", encodeIdValue(idValue)),
                 new Document("$set", encoded)
@@ -506,6 +517,7 @@ public final class MongoEntityAdapter implements KindAdapter<Entity<?, ?, ?>> {
             if (!mergeDoc.isEmpty())     pipeline.add(new Document("$set", mergeDoc));
             // updateOne(filter, pipeline, options) — Mongo 4.2+. Upsert
             // on _id-filter auto-stamps _id on insert; no $setOnInsert.
+            WriteGuard.verify();
             docColl.updateOne(
                 Filters.eq("_id", encodeIdValue(idValue)),
                 pipeline,
@@ -732,6 +744,7 @@ public final class MongoEntityAdapter implements KindAdapter<Entity<?, ?, ?>> {
         Bson filter = Filters.and(Filters.eq("_id", encodeIdValue(op.sessionId())),
                 Filters.in("startup_id", op.previousStartups().stream().map(MongoEntityAdapter::encodeIndexValue).toList()),
                 Filters.ne("startup_id", encodeIndexValue(op.startupId())));
+        WriteGuard.verify();
         return docColl(id).updateOne(filter, Updates.combine(
                 Updates.set("startup_id", encodeIndexValue(op.startupId())), Updates.set("closed_at", 0L))).getModifiedCount();
     }
@@ -743,14 +756,14 @@ public final class MongoEntityAdapter implements KindAdapter<Entity<?, ?, ?>> {
         if (op.value() == null) requireField(shape, op.fromField());
         String selector = op.indexName() == null ? "_id" : stripDir(requireIndex(kind, op.indexName()).fields().get(0));
         Object key = op.indexName() == null ? encodeIdValue(op.key()) : encodeIndexValue(op.key());
-        // Documents migrated from the legacy backend may lack the field entirely; that reads as the sentinel too.
-        Bson atSentinel = Filters.or(Filters.eq(op.field(), encodeIndexValue(op.sentinel())), Filters.eq(op.field(), null));
-        Bson filter = Filters.and(Filters.eq(selector, key), atSentinel);
+        Bson filter = Filters.and(Filters.eq(selector, key), Filters.eq(op.field(), encodeIndexValue(op.sentinel())));
         if (op.value() != null) {
+            WriteGuard.verify();
             return docColl(id).updateMany(filter, Updates.set(op.field(), encodeIndexValue(op.value()))).getModifiedCount();
         }
         // Pipeline form so the row's own column can be the source value.
         Bson copy = new Document("$set", new Document(op.field(), "$" + op.fromField()));
+        WriteGuard.verify();
         return docColl(id).updateMany(filter, List.of(copy)).getModifiedCount();
     }
 
@@ -759,7 +772,25 @@ public final class MongoEntityAdapter implements KindAdapter<Entity<?, ?, ?>> {
     }
 
     private <ID> void deleteById(@NotNull StoreId id, @NotNull EntityOps.DeleteByIdOp<ID> op) {
+        WriteGuard.verify();
         docColl(id).deleteOne(Filters.eq("_id", encodeIdValue(op.id())));
+    }
+
+    private long deleteOlderThan(@NotNull StoreId id, @NotNull DeleteOlderThanOp op) {
+        List<Bson> filters = new ArrayList<>();
+        for (String field : op.fields()) filters.add(Filters.lt(field, op.cutoffEpochMs()));
+        Bson filter = Filters.and(filters);
+        if (op.limit() == 0) {
+            WriteGuard.verify();
+            return docColl(id).deleteMany(filter).getDeletedCount();
+        }
+        List<Object> ids = new ArrayList<>(op.limit());
+        for (Document d : docColl(id).find(filter).projection(new Document("_id", 1)).limit(op.limit())) {
+            ids.add(d.get("_id"));
+        }
+        if (ids.isEmpty()) return 0;
+        WriteGuard.verify();
+        return docColl(id).deleteMany(Filters.and(filter, Filters.in("_id", ids))).getDeletedCount();
     }
 
     private void deleteByIndex(@NotNull StoreId id, @NotNull Entity<?, ?, ?> kind,
@@ -768,6 +799,7 @@ public final class MongoEntityAdapter implements KindAdapter<Entity<?, ?, ?>> {
         // Leading column equality — same contract as FindByIndexOp.
         // Multi-column indexes filter on the first declared field only.
         Bson filter = Filters.eq(stripDir(spec.fields().get(0)), encodeIndexValue(op.key()));
+        WriteGuard.verify();
         docColl(id).deleteMany(filter);
     }
 
@@ -1025,12 +1057,12 @@ public final class MongoEntityAdapter implements KindAdapter<Entity<?, ?, ?>> {
     // ============================== misc helpers ==============================
 
     private @NotNull MongoCollection<Document> docColl(@NotNull StoreId id) {
-        return docCollections.computeIfAbsent(id.qualified(), k -> db.getCollection(id.name()));
+        return docCollections.computeIfAbsent(id.qualified(), k -> db.getCollection(id.physicalName()));
     }
 
     private @NotNull MongoCollection<RawBsonDocument> rawCollection(@NotNull StoreId id) {
         return rawCollections.computeIfAbsent(id.qualified(),
-            k -> db.getCollection(id.name(), RawBsonDocument.class));
+            k -> db.getCollection(id.physicalName(), RawBsonDocument.class));
     }
 
     private static @NotNull IndexSpec requireIndex(@NotNull Entity<?, ?, ?> kind, @NotNull String name) {

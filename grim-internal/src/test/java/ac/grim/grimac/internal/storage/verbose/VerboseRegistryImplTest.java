@@ -9,9 +9,7 @@ import ac.grim.grimac.api.storage.check.CheckCatalogRow;
 import ac.grim.grimac.api.storage.kind.Operation;
 import ac.grim.grimac.api.storage.kind.ops.EntityOps;
 import ac.grim.grimac.api.storage.model.VerboseSchemaRecord;
-import ac.grim.grimac.api.storage.query.DeleteCriteria;
-import ac.grim.grimac.api.storage.query.Page;
-import ac.grim.grimac.api.storage.query.Query;
+import ac.grim.grimac.api.storage.registry.StoreRegistry;
 import ac.grim.grimac.api.storage.verbose.Verbose;
 import ac.grim.grimac.api.storage.verbose.VerboseSchema;
 import ac.grim.grimac.internal.storage.checks.CheckRegistry;
@@ -257,33 +255,12 @@ class VerboseRegistryImplTest {
         }
 
         @Override
-        @SuppressWarnings("removal")
-        public @NotNull <R> CompletionStage<Page<R>> query(@NotNull Category<?> cat, @NotNull Query<R> query) {
-            throw new UnsupportedOperationException();
-        }
-
-        @Override
-        public @NotNull <E> CompletionStage<Void> delete(@NotNull Category<E> cat, @NotNull DeleteCriteria criteria) {
-            throw new UnsupportedOperationException();
-        }
-
-        @Override
         public @NotNull CompletionStage<DeletionReport> forgetPlayer(@NotNull UUID uuid) {
             throw new UnsupportedOperationException();
         }
 
         @Override
-        public @NotNull CompletionStage<Long> countViolationsInSession(@NotNull UUID sessionId) {
-            throw new UnsupportedOperationException();
-        }
-
-        @Override
-        public @NotNull CompletionStage<Long> countUniqueChecksInSession(@NotNull UUID sessionId) {
-            throw new UnsupportedOperationException();
-        }
-
-        @Override
-        public @NotNull CompletionStage<Long> countSessionsByPlayer(@NotNull UUID player) {
+        public @NotNull StoreRegistry registry() {
             throw new UnsupportedOperationException();
         }
 

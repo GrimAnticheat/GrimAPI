@@ -1,6 +1,7 @@
 package ac.grim.grimac.internal.storage.migrate;
 
 import ac.grim.grimac.api.storage.model.SessionRecord;
+import ac.grim.grimac.internal.storage.util.UuidV7;
 import org.jetbrains.annotations.ApiStatus;
 
 import java.util.List;
@@ -50,7 +51,7 @@ public final class SessionReconstructor {
     private final CheckIdResolver checkIdResolver;
     private final ClientVersionResolver clientVersionResolver;
 
-    private UUID currentPlayer;
+    private V0Reader.V0Violation previous;
     private SessionRecord currentSession;
     private java.util.List<ReconstructedViolation> pendingInSession = new java.util.ArrayList<>();
 
@@ -65,15 +66,8 @@ public final class SessionReconstructor {
         this.emit = emit;
     }
 
-    public void accept(V0Reader.V0Violation v) {
-        if (currentPlayer == null || !currentPlayer.equals(v.playerUuid())) {
-            flush();
-            currentPlayer = v.playerUuid();
-        }
-
-        if (currentSession == null
-                || v.createdAtEpochMs() - currentSession.lastActivityEpochMs() > gapMs
-                || !sameServerContext(currentSession, v)) {
+    public UUID accept(V0Reader.V0Violation v) {
+        if (startsSession(previous, v, gapMs)) {
             if (currentSession != null) flushSession();
             currentSession = newSession(v);
         } else {
@@ -88,10 +82,10 @@ public final class SessionReconstructor {
                     currentSession.clientBrand(),
                     currentSession.clientVersion(),
                     currentSession.serverVersionString(),
-                    currentSession.instanceId(),
-                    currentSession.sessionBlobs());
+                    currentSession.instanceId());
         }
 
+        previous = v;
         String legacyName = lookup.checkName(v.checkNameId());
         int checkId = checkIdResolver.resolve(legacyName);
         pendingInSession.add(new ReconstructedViolation(
@@ -102,12 +96,13 @@ public final class SessionReconstructor {
                 v.vl(),
                 v.createdAtEpochMs(),
                 sanitizeVerbose(v.verbose())));
+        return currentSession.sessionId();
     }
 
     public void flush() {
         if (currentSession != null) flushSession();
         currentSession = null;
-        currentPlayer = null;
+        previous = null;
     }
 
     private void flushSession() {
@@ -119,7 +114,7 @@ public final class SessionReconstructor {
         String clientVersionStr = lookup.clientVersion(v.clientVersionId());
         int clientVersionPvn = clientVersionResolver.resolve(clientVersionStr);
         return new SessionRecord(
-                UUID.randomUUID(),
+                UuidV7.fromTimestampMs(v.createdAtEpochMs(), v.legacyId()),
                 v.playerUuid(),
                 lookup.server(v.serverId()),
                 v.createdAtEpochMs(),
@@ -129,18 +124,18 @@ public final class SessionReconstructor {
                 lookup.clientBrand(v.clientBrandId()),
                 clientVersionPvn,
                 lookup.serverVersion(v.serverVersionId()),
-                /*instanceId=*/null, // V0 data predates the instance registry
-                List.of());
+                /*instanceId=*/null); // V0 data predates the instance registry
     }
 
-    private boolean sameServerContext(SessionRecord s, V0Reader.V0Violation v) {
-        // Sessions are scoped per (uuid, server_name). A server change
-        // within the gap window still starts a new session.
-        return s.serverName() == null
-                || s.serverName().equals(lookup.server(v.serverId()));
+    static boolean startsSession(V0Reader.V0Violation last, V0Reader.V0Violation next, long gap) {
+        return last == null || !last.playerUuid().equals(next.playerUuid())
+                || next.createdAtEpochMs() - last.createdAtEpochMs() > gap
+                || last.serverId() != next.serverId() || last.grimVersionId() != next.grimVersionId()
+                || last.clientBrandId() != next.clientBrandId() || last.clientVersionId() != next.clientVersionId()
+                || last.serverVersionId() != next.serverVersionId();
     }
 
-    private static String sanitizeVerbose(String verbose) {
+    static String sanitizeVerbose(String verbose) {
         if (verbose == null) return null;
         int marker = verbose.indexOf(" /gl ");
         return marker >= 0 ? verbose.substring(0, marker) : verbose;

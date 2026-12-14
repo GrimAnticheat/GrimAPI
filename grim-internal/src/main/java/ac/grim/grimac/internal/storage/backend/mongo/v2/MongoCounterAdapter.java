@@ -12,6 +12,7 @@ import ac.grim.grimac.api.storage.kind.ops.CounterOps;
 import ac.grim.grimac.api.storage.registry.Migration;
 import ac.grim.grimac.api.storage.registry.StoreId;
 import ac.grim.grimac.internal.storage.codec.bson.BsonBinaries;
+import ac.grim.grimac.internal.storage.core.WriteGuard;
 import com.mongodb.client.MongoCollection;
 import com.mongodb.client.MongoDatabase;
 import com.mongodb.client.model.Filters;
@@ -93,10 +94,11 @@ public final class MongoCounterAdapter implements KindAdapter<Counter<?>> {
 
     @Override
     public void ensureStore(@NotNull StoreId id, @NotNull Counter<?> kind) throws BackendException {
-        String coll = id.name();
+        String coll = id.physicalName();
         try {
             if (!collectionExists(coll)) {
                 try {
+                    WriteGuard.verify();
                     db.createCollection(coll);
                 } catch (com.mongodb.MongoCommandException mce) {
                     if (mce.getErrorCode() != NAMESPACE_EXISTS) throw mce;
@@ -114,7 +116,8 @@ public final class MongoCounterAdapter implements KindAdapter<Counter<?>> {
     @Override
     public void dropStore(@NotNull StoreId id, @NotNull Counter<?> kind) throws BackendException {
         try {
-            db.getCollection(id.name()).drop();
+            WriteGuard.verify();
+            db.getCollection(id.physicalName()).drop();
             collections.remove(id.qualified());
         } catch (RuntimeException e) {
             throw new BackendException("failed to drop counter " + id, e);
@@ -185,6 +188,7 @@ public final class MongoCounterAdapter implements KindAdapter<Counter<?>> {
                 // Atomic $inc upsert. $setOnInsert ensures _id is stamped
                 // exactly once on first insert; later increments leave
                 // _id alone.
+                WriteGuard.verify();
                 coll.updateOne(
                     Filters.eq("_id", encodeKey(key)),
                     Updates.combine(
@@ -242,6 +246,7 @@ public final class MongoCounterAdapter implements KindAdapter<Counter<?>> {
     }
 
     private long incrementBy(@NotNull StoreId id, @NotNull CounterOps.IncrementByOp<?> op) {
+        WriteGuard.verify();
         Document after = coll(id).findOneAndUpdate(
             Filters.eq("_id", encodeKey(op.key())),
             Updates.combine(
@@ -255,6 +260,7 @@ public final class MongoCounterAdapter implements KindAdapter<Counter<?>> {
         // $max promotes the field to the larger of current vs incoming.
         // Atomic, single round-trip. Upsert with $setOnInsert covers
         // first-write where no doc exists.
+        WriteGuard.verify();
         Document after = coll(id).findOneAndUpdate(
             Filters.eq("_id", encodeKey(op.key())),
             Updates.combine(
@@ -324,6 +330,6 @@ public final class MongoCounterAdapter implements KindAdapter<Counter<?>> {
     }
 
     private @NotNull MongoCollection<Document> coll(@NotNull StoreId id) {
-        return collections.computeIfAbsent(id.qualified(), k -> db.getCollection(id.name()));
+        return collections.computeIfAbsent(id.qualified(), k -> db.getCollection(id.physicalName()));
     }
 }

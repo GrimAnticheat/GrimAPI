@@ -3,20 +3,13 @@ package ac.grim.grimac.api.storage.codec;
 import org.jetbrains.annotations.ApiStatus;
 import org.jetbrains.annotations.NotNull;
 
+import java.util.List;
+
 /**
  * Codec registry / factory. Looks up or generates a {@link Codec} for a
- * {@link Persistent} record class. Thread-safe; results cached forever
- * inside the installed {@link Provider}.
- * <p>
- * On first call to {@link #of}, if no provider has been installed yet,
- * attempts to lazy-bootstrap {@code grim-internal}'s
- * {@code MethodHandleCodecFactory} via reflection — keeps {@code grim-api}
- * free of a build-time dep on {@code grim-internal} while ensuring any
- * production deployment (which always ships grim-internal) gets a working
- * provider without manual bootstrap wiring.
- * <p>
- * Test-only deployments without {@code grim-internal} on the classpath
- * still get the original "no provider installed" error.
+ * {@link Persistent} record class, and provides built-in scalar codecs for
+ * {@link ac.grim.grimac.api.storage.kind.KeyValueScoped} value types.
+ * Thread-safe; results cached forever inside the installed {@link Provider}.
  */
 @ApiStatus.Experimental
 public final class Codecs {
@@ -29,6 +22,9 @@ public final class Codecs {
                     + "or call Codecs.install() at startup");
         }
     };
+
+    private static final Codec<byte[]> OPAQUE_BYTES = scalarCodec(byte[].class);
+    private static final Codec<String> UTF8_STRING = scalarCodec(String.class);
 
     private static volatile Provider provider = THROWING_DEFAULT;
     private static volatile boolean bootstrapTried = false;
@@ -45,6 +41,16 @@ public final class Codecs {
         return p.create(recordType);
     }
 
+    /** Scalar codec marker for opaque {@code byte[]} values in {@code KeyValueScoped} stores. */
+    public static @NotNull Codec<byte[]> opaqueBytes() {
+        return OPAQUE_BYTES;
+    }
+
+    /** Scalar codec marker for UTF-8 {@code String} values in {@code KeyValueScoped} stores. */
+    public static @NotNull Codec<String> utf8String() {
+        return UTF8_STRING;
+    }
+
     /** Install the provider. Called by {@code grim-internal} at startup; idempotent. */
     public static void install(@NotNull Provider p) {
         provider = p;
@@ -56,6 +62,23 @@ public final class Codecs {
         return provider != THROWING_DEFAULT;
     }
 
+    private static <T> @NotNull Codec<T> scalarCodec(@NotNull Class<T> type) {
+        EncodeShape shape = new EncodeShape(
+                "value", null, List.of(), List.of(),
+                List.of(new EncodeShape.FieldDef("value", type, FieldKind.VALUE,
+                        false, 0, MergeMode.OVERWRITE, 0L)),
+                1);
+        return new Codec<>() {
+            @Override public @NotNull Class<T> recordType() { return type; }
+            @Override public @NotNull EncodeShape shape() { return shape; }
+            @Override public int version() { return 1; }
+            @Override public Object indexField(@NotNull T record, @NotNull String fieldName) {
+                throw new UnsupportedOperationException(
+                        "scalar codec for " + type.getSimpleName() + " has no introspectable fields");
+            }
+        };
+    }
+
     private static synchronized void tryBootstrapFromInternal() {
         if (bootstrapTried) return;
         bootstrapTried = true;
@@ -65,15 +88,13 @@ public final class Codecs {
             factory.getMethod("installAsDefaultProvider").invoke(null);
         } catch (ClassNotFoundException | NoSuchMethodException ignored) {
             // grim-internal not on classpath, or factory shape changed.
-            // Leave the throwing default in place — the first of() call gets a
-            // clear error rather than a mysterious downstream NPE.
         } catch (ReflectiveOperationException e) {
             throw new IllegalStateException(
                 "failed to lazy-bootstrap MethodHandleCodecFactory; install() it explicitly", e);
         }
     }
 
-    /** SPI for the actual generator implementation (reflective MethodHandle or, later, ASM). */
+    /** SPI for the actual generator implementation. */
     public interface Provider {
         <R> @NotNull Codec<R> create(@NotNull Class<R> recordType);
     }

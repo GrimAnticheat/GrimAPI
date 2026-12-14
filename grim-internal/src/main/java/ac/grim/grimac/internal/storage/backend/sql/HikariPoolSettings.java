@@ -8,9 +8,9 @@ import org.jetbrains.annotations.NotNull;
 /**
  * Shared HikariCP pool settings for SQL backends that construct a Hikari pool.
  *
- * <p>Keep this under the provider-owned backend config so every platform feeds
- * the same validated settings into the pool before {@link com.zaxxer.hikari.HikariDataSource}
- * seals the config.
+ * <p>Keep this under the provider-owned backend config rather than the plugin
+ * lifecycle so every platform feeds the same settings into the pool before
+ * {@link com.zaxxer.hikari.HikariDataSource} seals the config.
  */
 @ApiStatus.Internal
 public record HikariPoolSettings(
@@ -77,10 +77,4 @@ public record HikariPoolSettings(
         config.setConnectionTimeout(connectionTimeoutMs);
     }
 
-    public int connectionTimeoutSeconds() {
-        if (connectionTimeoutMs == 0L) {
-            return 0;
-        }
-        return (int) Math.max(1L, (connectionTimeoutMs + 999L) / 1_000L);
-    }
 }

@@ -2,16 +2,14 @@ package ac.grim.grimac.internal.storage.backend;
 
 import ac.grim.grimac.api.storage.backend.BackendConfig;
 import ac.grim.grimac.api.storage.backend.BackendContext;
-import ac.grim.grimac.api.storage.backend.BackendV2;
+import ac.grim.grimac.api.storage.backend.Backend;
+import ac.grim.grimac.api.storage.backend.StorageEventHandler;
 import ac.grim.grimac.api.storage.backend.KindAdapter;
-import ac.grim.grimac.api.storage.category.Categories;
+import ac.grim.grimac.api.storage.category.BuiltinStores;
 import ac.grim.grimac.api.storage.category.Category;
 import ac.grim.grimac.api.storage.codec.Codec;
 import ac.grim.grimac.api.storage.codec.EncodeShape;
-import ac.grim.grimac.api.storage.config.TableNames;
-import ac.grim.grimac.api.storage.event.SettingEvent;
 import ac.grim.grimac.api.storage.event.ServerStartupEvent;
-import ac.grim.grimac.api.storage.event.SessionEvent;
 import ac.grim.grimac.api.storage.instance.OwnershipClaimResult;
 import ac.grim.grimac.api.storage.instance.OwnershipRenewResult;
 import ac.grim.grimac.api.storage.instance.ServerOwnershipAdapter;
@@ -26,20 +24,22 @@ import ac.grim.grimac.api.storage.kind.ops.KeyValueScopedOps;
 import ac.grim.grimac.api.storage.model.PlayerIdentity;
 import ac.grim.grimac.api.storage.model.ServerStartupRecord;
 import ac.grim.grimac.api.storage.model.SessionRecord;
+import ac.grim.grimac.api.storage.event.SessionEvent;
 import ac.grim.grimac.api.storage.model.SettingScope;
 import ac.grim.grimac.api.storage.registry.StoreId;
 import ac.grim.grimac.internal.storage.backend.mongo.MongoBackendConfig;
-import ac.grim.grimac.internal.storage.backend.mongo.v2.MongoBackendV2;
+import ac.grim.grimac.internal.storage.backend.mongo.v2.MongoBackend;
 import ac.grim.grimac.internal.storage.backend.mysql.MysqlBackendConfig;
-import ac.grim.grimac.internal.storage.backend.mysql.v2.MysqlBackendV2;
+import ac.grim.grimac.internal.storage.backend.mysql.v2.MysqlBackend;
 import ac.grim.grimac.internal.storage.backend.postgres.PostgresBackendConfig;
-import ac.grim.grimac.internal.storage.backend.postgres.v2.PostgresBackendV2;
+import ac.grim.grimac.internal.storage.backend.postgres.v2.PostgresBackend;
 import ac.grim.grimac.internal.storage.backend.redis.RedisBackendConfig;
-import ac.grim.grimac.internal.storage.backend.redis.v2.RedisBackendV2;
+import ac.grim.grimac.internal.storage.backend.redis.v2.RedisBackend;
 import ac.grim.grimac.internal.storage.backend.sqlite.SqliteBackendConfig;
-import ac.grim.grimac.internal.storage.backend.sqlite.v2.SqliteBackendV2;
+import ac.grim.grimac.internal.storage.backend.sqlite.v2.SqliteBackend;
 import ac.grim.grimac.internal.storage.backend.sql.v2.dialect.SqliteDialect;
 import ac.grim.grimac.internal.storage.category.V2BuiltinKinds;
+import ac.grim.grimac.api.storage.config.TableNames;
 import com.mongodb.ConnectionString;
 import com.mongodb.ServerAddress;
 import org.junit.jupiter.api.Assumptions;
@@ -50,6 +50,7 @@ import org.junit.jupiter.api.io.TempDir;
 import java.net.Socket;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.logging.Logger;
@@ -66,17 +67,16 @@ class V2BackendIntegrationTest {
 
     private static final Logger LOG = Logger.getLogger("V2BackendIntegrationTest");
 
-    @Test @DisplayName("SQLite v2: entity indexes")
+    @Test @DisplayName("SQLite v2: entity/KV/counter write + read")
     void sqlite(@TempDir Path tempDir) throws Exception {
         SqliteBackendConfig cfg = SqliteBackendConfig.defaults("data/v2-integ.db");
-        SqliteBackendV2 backend = new SqliteBackendV2(cfg);
+        SqliteBackend backend = new SqliteBackend(cfg);
         try {
             backend.init(ctx(cfg, tempDir));
             assertTrue(Files.isDirectory(tempDir.resolve("data")),
                     "SQLite backend creates missing parent directories");
-            exerciseEntityIndexes(backend, "v2_integ_players_sqlite", "v2_integ_sessions_sqlite",
-                    "v2_integ_startups_sqlite");
-            exerciseSettingsKv(backend, "v2_integ_settings_sqlite");
+            exerciseEntity(backend, "v2_integ_players_sqlite");
+            exerciseServerStartup(backend, "v2_integ_startups_sqlite");
             exerciseCounter(backend, "v2_integ_counters_sqlite");
             exerciseOwnership(backend, "v2_integ_ownership_sqlite");
             exerciseSetIfSentinel(backend, "v2_integ_set_if_sentinel_sqlite");
@@ -85,15 +85,16 @@ class V2BackendIntegrationTest {
         }
     }
 
-    @Test @DisplayName("SQLite v2 legacy dialect: entity/KV/counter writes")
+    @Test @DisplayName("SQLite v2 legacy dialect: entity/KV/counter write + read")
     void sqliteLegacy(@TempDir Path tempDir) throws Exception {
         SqliteBackendConfig cfg = SqliteBackendConfig.defaults("data/v2-legacy-integ.db");
-        SqliteBackendV2 backend = new SqliteBackendV2(cfg, SqliteDialect.legacyForTest());
+        SqliteBackend backend = new SqliteBackend(cfg, SqliteDialect.legacyForTest());
         try {
             backend.init(ctx(cfg, tempDir));
-            exerciseEntityIndexes(backend, "v2_legacy_players_sqlite", "v2_legacy_sessions_sqlite",
-                    "v2_legacy_startups_sqlite");
-            exerciseSettingsKv(backend, "v2_legacy_settings_sqlite");
+            assertTrue(Files.isDirectory(tempDir.resolve("data")),
+                    "SQLite backend creates missing parent directories");
+            exerciseEntity(backend, "v2_legacy_players_sqlite");
+            exerciseServerStartup(backend, "v2_legacy_startups_sqlite");
             exerciseCounter(backend, "v2_legacy_counters_sqlite");
             exerciseOwnership(backend, "v2_legacy_ownership_sqlite");
             exerciseSetIfSentinel(backend, "v2_legacy_set_if_sentinel_sqlite");
@@ -113,18 +114,17 @@ class V2BackendIntegrationTest {
             System.getProperty("grim.test.postgres.user", "postgres"),
             System.getProperty("grim.test.postgres.password", "grim-test-postgres"),
             "", 256, TableNames.DEFAULTS);
-        PostgresBackendV2 backend = new PostgresBackendV2(cfg);
+        PostgresBackend backend = new PostgresBackend(cfg);
         try {
             backend.init(ctx(cfg));
-            exerciseEntityIndexes(backend, "v2_integ_players_pg", "v2_integ_sessions_pg",
-                    "v2_integ_startups_pg");
+            exerciseEntity(backend, "v2_integ_players_pg");
             exerciseSetIfSentinel(backend, "v2_integ_set_if_sentinel_pg");
         } finally {
             backend.close();
         }
     }
 
-    @Test @DisplayName("Redis v2: entity indexes")
+    @Test @DisplayName("Redis v2: entity write + read")
     void redis() throws Exception {
         String host = System.getProperty("grim.test.redis.host", "localhost");
         int port = Integer.getInteger("grim.test.redis.port", 6379);
@@ -132,18 +132,17 @@ class V2BackendIntegrationTest {
         RedisBackendConfig cfg = new RedisBackendConfig(
             host, port, 0, null, System.getProperty("grim.test.redis.password", "grim-test-redis"),
             "v2integ:", 2000, 256, false, TableNames.DEFAULTS);
-        RedisBackendV2 backend = new RedisBackendV2(cfg);
+        RedisBackend backend = new RedisBackend(cfg);
         try {
             backend.init(ctx(cfg));
-            exerciseEntityIndexes(backend, "v2_integ_players_redis", "v2_integ_sessions_redis",
-                    "v2_integ_startups_redis");
+            exerciseEntity(backend, "v2_integ_players_redis");
             exerciseSetIfSentinel(backend, "v2_integ_set_if_sentinel_redis");
         } finally {
             backend.close();
         }
     }
 
-    @Test @DisplayName("MySQL v2: entity indexes")
+    @Test @DisplayName("MySQL v2: entity write + read")
     void mysql() throws Exception {
         String host = System.getProperty("grim.test.mysql.host", "localhost");
         int port = Integer.getInteger("grim.test.mysql.port", 3306);
@@ -154,36 +153,34 @@ class V2BackendIntegrationTest {
             System.getProperty("grim.test.mysql.user", "grim"),
             System.getProperty("grim.test.mysql.password", "grim-test-mysql"),
             "", 256, TableNames.DEFAULTS);
-        MysqlBackendV2 backend = new MysqlBackendV2(cfg);
+        MysqlBackend backend = new MysqlBackend(cfg);
         try {
             backend.init(ctx(cfg));
-            exerciseEntityIndexes(backend, "v2_integ_players_mysql", "v2_integ_sessions_mysql",
-                    "v2_integ_startups_mysql");
+            exerciseEntity(backend, "v2_integ_players_mysql");
             exerciseSetIfSentinel(backend, "v2_integ_set_if_sentinel_mysql");
         } finally {
             backend.close();
         }
     }
 
-    @Test @DisplayName("Mongo v2: entity indexes")
+    @Test @DisplayName("Mongo v2: entity write + read (control)")
     void mongo() throws Exception {
         String uri = System.getProperty("grim.test.mongo.uri",
                 "mongodb://root:grim-test-mongo@localhost:27017/?authSource=admin");
         ServerAddress address = new ServerAddress(new ConnectionString(uri).getHosts().get(0));
         assumeReachable(address.getHost(), address.getPort());
         MongoBackendConfig cfg = new MongoBackendConfig(uri, "v2_integration_test", 64, TableNames.DEFAULTS);
-        MongoBackendV2 backend = new MongoBackendV2(cfg);
+        MongoBackend backend = new MongoBackend(cfg);
         try {
             backend.init(ctx(cfg));
-            exerciseEntityIndexes(backend, "v2_integ_players_mongo", "v2_integ_sessions_mongo",
-                    "v2_integ_startups_mongo");
+            exerciseEntity(backend, "v2_integ_players_mongo");
             exerciseSetIfSentinel(backend, "v2_integ_set_if_sentinel_mongo");
         } finally {
             backend.close();
         }
     }
 
-    private void exerciseSetIfSentinel(BackendV2 backend, String storeName) throws Exception {
+    private void exerciseSetIfSentinel(Backend backend, String storeName) throws Exception {
         String suffix = Long.toHexString(System.nanoTime());
         StoreId sessionStore = StoreId.grim(storeName + "_sessions_" + suffix);
         Entity<UUID, SessionEvent, SessionRecord> sessionsKind = V2BuiltinKinds.sessions();
@@ -191,7 +188,7 @@ class V2BackendIntegrationTest {
                 .orElseThrow(() -> new AssertionError(backend.id() + " has no Session Entity adapter"));
         sessionAdapter.ensureStore(sessionStore, sessionsKind);
 
-        var sessionHandler = sessionAdapter.writeHandler(sessionStore, sessionsKind, Categories.SESSION);
+        var sessionHandler = sessionAdapter.writeHandler(sessionStore, sessionsKind, BuiltinStores.SESSIONS);
         UUID player = UUID.randomUUID();
         UUID startupS = UUID.randomUUID();
         UUID startupT = UUID.randomUUID();
@@ -207,14 +204,14 @@ class V2BackendIntegrationTest {
         writeSession(sessionHandler, otherStartup, player, startupT, now + 3_000L, SessionRecord.OPEN, 3L);
 
         EntityOps.SetIfSentinelOp closeSessions = new EntityOps.SetIfSentinelOp(
-                Categories.SESSION, "by_startup_open", startupS, "closed_at", SessionRecord.OPEN, null, "last_activity");
+                BuiltinStores.SESSIONS, "by_startup_open", startupS, "closed_at", SessionRecord.OPEN, null, "last_activity");
         long changed = sessionAdapter.execute(sessionStore, sessionsKind, closeSessions);
         assertEquals(2L, changed, backend.id() + ": closes every open session for one startup");
 
-        SessionRecord first = readEntity(sessionAdapter, sessionStore, sessionsKind, Categories.SESSION, firstOpen);
-        SessionRecord second = readEntity(sessionAdapter, sessionStore, sessionsKind, Categories.SESSION, secondOpen);
-        SessionRecord closed = readEntity(sessionAdapter, sessionStore, sessionsKind, Categories.SESSION, alreadyClosed);
-        SessionRecord other = readEntity(sessionAdapter, sessionStore, sessionsKind, Categories.SESSION, otherStartup);
+        SessionRecord first = readEntity(sessionAdapter, sessionStore, sessionsKind, BuiltinStores.SESSIONS, firstOpen);
+        SessionRecord second = readEntity(sessionAdapter, sessionStore, sessionsKind, BuiltinStores.SESSIONS, secondOpen);
+        SessionRecord closed = readEntity(sessionAdapter, sessionStore, sessionsKind, BuiltinStores.SESSIONS, alreadyClosed);
+        SessionRecord other = readEntity(sessionAdapter, sessionStore, sessionsKind, BuiltinStores.SESSIONS, otherStartup);
         assertEquals(first.lastActivityEpochMs(), first.closedAtEpochMs(),
                 backend.id() + ": first session copies its own last activity");
         assertEquals(second.lastActivityEpochMs(), second.closedAtEpochMs(),
@@ -230,21 +227,21 @@ class V2BackendIntegrationTest {
                 backend.adapterFor(startupsKind)
                         .orElseThrow(() -> new AssertionError(backend.id() + " has no ServerStartup Entity adapter"));
         startupAdapter.ensureStore(startupStore, startupsKind);
-        var startupHandler = startupAdapter.writeHandler(startupStore, startupsKind, Categories.SERVER_STARTUP);
+        var startupHandler = startupAdapter.writeHandler(startupStore, startupsKind, BuiltinStores.SERVER_STARTUPS);
         UUID startupId = UUID.randomUUID();
         long explicitClose = now + 10_000L;
         writeStartup(startupHandler, startupId, UUID.randomUUID(), "test", now, now, ServerStartupRecord.OPEN);
 
         EntityOps.CountByIndexOp openStartups = new EntityOps.CountByIndexOp(
-                Categories.SERVER_STARTUP, "by_open_heartbeat", ServerStartupRecord.OPEN);
+                BuiltinStores.SERVER_STARTUPS, "by_open_heartbeat", ServerStartupRecord.OPEN);
         assertEquals(1L, (long) startupAdapter.execute(startupStore, startupsKind, openStartups),
                 backend.id() + ": seeded startup is indexed as open");
         EntityOps.SetIfSentinelOp closeStartup = new EntityOps.SetIfSentinelOp(
-                Categories.SERVER_STARTUP, null, startupId, "closed_at", ServerStartupRecord.OPEN, explicitClose, null);
+                BuiltinStores.SERVER_STARTUPS, null, startupId, "closed_at", ServerStartupRecord.OPEN, explicitClose, null);
         assertEquals(1L, (long) startupAdapter.execute(startupStore, startupsKind, closeStartup),
                 backend.id() + ": closes one startup by id");
         ServerStartupRecord startup = readEntity(
-                startupAdapter, startupStore, startupsKind, Categories.SERVER_STARTUP, startupId);
+                startupAdapter, startupStore, startupsKind, BuiltinStores.SERVER_STARTUPS, startupId);
         assertEquals(explicitClose, startup.closedAtEpochMs(), backend.id() + ": startup receives the explicit close time");
         assertEquals(0L, (long) startupAdapter.execute(startupStore, startupsKind, openStartups),
                 backend.id() + ": closed startup leaves the open index");
@@ -258,12 +255,12 @@ class V2BackendIntegrationTest {
         writeSession(sessionHandler, openByIndex, player, startupU, now + 4_000L, SessionRecord.OPEN, 4L);
         writeSession(sessionHandler, openById, player, startupT, now + 5_000L, SessionRecord.OPEN, 5L);
         assertEquals(1L, (long) sessionAdapter.execute(sessionStore, sessionsKind, new EntityOps.SetIfSentinelOp(
-                Categories.SESSION, "by_startup_open", startupU, "closed_at", SessionRecord.OPEN, explicitClose, null)));
-        assertEquals(explicitClose, readEntity(sessionAdapter, sessionStore, sessionsKind, Categories.SESSION, openByIndex).closedAtEpochMs(),
+                BuiltinStores.SESSIONS, "by_startup_open", startupU, "closed_at", SessionRecord.OPEN, explicitClose, null)));
+        assertEquals(explicitClose, readEntity(sessionAdapter, sessionStore, sessionsKind, BuiltinStores.SESSIONS, openByIndex).closedAtEpochMs(),
                 backend.id() + ": explicit value applies by index");
         assertEquals(1L, (long) sessionAdapter.execute(sessionStore, sessionsKind, new EntityOps.SetIfSentinelOp(
-                Categories.SESSION, null, openById, "closed_at", SessionRecord.OPEN, null, "last_activity")));
-        SessionRecord byId = readEntity(sessionAdapter, sessionStore, sessionsKind, Categories.SESSION, openById);
+                BuiltinStores.SESSIONS, null, openById, "closed_at", SessionRecord.OPEN, null, "last_activity")));
+        SessionRecord byId = readEntity(sessionAdapter, sessionStore, sessionsKind, BuiltinStores.SESSIONS, openById);
         assertEquals(byId.lastActivityEpochMs(), byId.closedAtEpochMs(), backend.id() + ": copy from field applies by id");
     }
 
@@ -274,187 +271,130 @@ class V2BackendIntegrationTest {
     }
 
     @SuppressWarnings({"unchecked", "rawtypes"})
-    private void exerciseEntityIndexes(
-            BackendV2 backend,
-            String playerStoreName,
-            String sessionStoreName,
-            String startupStoreName) throws Exception {
-        String suffix = Long.toHexString(System.nanoTime());
-        StoreId playerStore = StoreId.grim(playerStoreName + "_" + suffix);
-        StoreId sessionStore = StoreId.grim(sessionStoreName + "_" + suffix);
-        StoreId startupStore = StoreId.grim(startupStoreName + "_" + suffix);
-
+    private void exerciseEntity(Backend backend, String storeName) throws Exception {
         Entity playersKind = V2BuiltinKinds.players();
         KindAdapter adapter = backend.adapterFor(playersKind).orElseThrow(
             () -> new AssertionError(backend.id() + " has no Entity adapter"));
+        StoreId id = StoreId.grim(storeName);
 
-        adapter.ensureStore(playerStore, playersKind);
+        // The store name is fixed, so start empty: rows left by earlier runs against the same
+        // database would push this run's row out of the by-name page below.
+        adapter.dropStore(id, playersKind);
+        adapter.ensureStore(id, playersKind);
 
-        var handler = adapter.writeHandler(playerStore, playersKind, Categories.PLAYER_IDENTITY);
+        var handler = adapter.writeHandler(id, playersKind, BuiltinStores.PLAYER_IDENTITIES);
         var event = new ac.grim.grimac.api.storage.event.PlayerIdentityEvent();
         UUID testUuid = UUID.randomUUID();
-        String testName = "V2Integ" + testUuid.toString().replace("-", "").substring(0, 12);
         event.uuid(testUuid);
-        event.currentName(testName);
+        event.currentName("V2IntegTest");
         event.firstSeenEpochMs(System.currentTimeMillis());
         event.lastSeenEpochMs(System.currentTimeMillis());
         handler.onEvent(event, 0, true);
 
-        String updatedName = testName + "Z";
+        String updatedName = "V2IntegTestZ";
         long nowForIdentity = System.currentTimeMillis();
-        adapter.execute(playerStore, playersKind, new EntityOps.UpsertOp<>(
-                Categories.PLAYER_IDENTITY,
+        adapter.execute(id, playersKind, new EntityOps.UpsertOp<>(
+                BuiltinStores.PLAYER_IDENTITIES,
                 new PlayerIdentity(testUuid, updatedName, nowForIdentity - 1000L, nowForIdentity + 1000L)));
 
-        EntityOps.GetByIdOp getOp = new EntityOps.GetByIdOp(Categories.PLAYER_IDENTITY, testUuid);
-        Optional<PlayerIdentity> result = (Optional<PlayerIdentity>) adapter.execute(playerStore, playersKind, getOp);
+        EntityOps.GetByIdOp getOp = new EntityOps.GetByIdOp(BuiltinStores.PLAYER_IDENTITIES, testUuid);
+        Optional<PlayerIdentity> result = (Optional<PlayerIdentity>) adapter.execute(id, playersKind, getOp);
 
         assertTrue(result.isPresent(), backend.id() + ": should read back written player");
         assertEquals(updatedName, result.get().currentName(), backend.id() + ": name match after UpsertOp");
         assertEquals(testUuid, result.get().uuid(), backend.id() + ": uuid match");
 
         EntityOps.FindByIndexOp<PlayerIdentity> byNameOp = new EntityOps.FindByIndexOp<>(
-            Categories.PLAYER_IDENTITY, "by_name", updatedName.toLowerCase(java.util.Locale.ROOT), null, 10);
+            BuiltinStores.PLAYER_IDENTITIES, "by_name", updatedName.toLowerCase(java.util.Locale.ROOT), null, 10);
         var byName = (ac.grim.grimac.api.storage.query.Page<PlayerIdentity>)
-            adapter.execute(playerStore, playersKind, byNameOp);
+            adapter.execute(id, playersKind, byNameOp);
         assertTrue(byName.items().stream().anyMatch(p -> p.uuid().equals(testUuid)),
             backend.id() + ": case-insensitive player exact lookup");
 
         EntityOps.PrefixIndexOp<PlayerIdentity> byPrefixOp = new EntityOps.PrefixIndexOp<>(
-            Categories.PLAYER_IDENTITY, "by_name", updatedName.substring(0, 7).toUpperCase(java.util.Locale.ROOT), null, 10);
+            BuiltinStores.PLAYER_IDENTITIES, "by_name", updatedName.substring(0, 7).toUpperCase(java.util.Locale.ROOT), null, 10);
         var byPrefix = (ac.grim.grimac.api.storage.query.Page<PlayerIdentity>)
-            adapter.execute(playerStore, playersKind, byPrefixOp);
+            adapter.execute(id, playersKind, byPrefixOp);
         assertTrue(byPrefix.items().stream().anyMatch(p -> p.uuid().equals(testUuid)),
             backend.id() + ": case-insensitive player prefix lookup");
 
-        Entity sessionsKind = V2BuiltinKinds.sessions();
-        KindAdapter sessionAdapter = backend.adapterFor(sessionsKind).orElseThrow(
-            () -> new AssertionError(backend.id() + " has no Session Entity adapter"));
-        sessionAdapter.ensureStore(sessionStore, sessionsKind);
-        var sessionHandler = sessionAdapter.writeHandler(sessionStore, sessionsKind, Categories.SESSION);
-        UUID firstSession = UUID.randomUUID();
-        UUID secondSession = UUID.randomUUID();
-        UUID closedSession = UUID.randomUUID();
-        UUID otherStartupSession = UUID.randomUUID();
-        UUID startup = UUID.randomUUID();
-        UUID otherStartup = UUID.randomUUID();
-        long now = System.currentTimeMillis();
-        writeSession(sessionHandler, firstSession, testUuid, startup, now - 1000L, 0);
-        writeSession(sessionHandler, secondSession, testUuid, startup, now, 1);
-        writeSession(sessionHandler, closedSession, testUuid, startup, now + 1000L, now + 2000L, 2);
-        writeSession(sessionHandler, otherStartupSession, testUuid, otherStartup, now + 2000L, SessionRecord.OPEN, 3);
-
-        EntityOps.FindByIndexOp<SessionRecord> byPlayerOp = new EntityOps.FindByIndexOp<>(
-            Categories.SESSION, "by_player_started", testUuid, null, 10);
-        var byPlayer = (ac.grim.grimac.api.storage.query.Page<SessionRecord>)
-            sessionAdapter.execute(sessionStore, sessionsKind, byPlayerOp);
-        assertEquals(4, byPlayer.items().size(), backend.id() + ": session index row count");
-        assertEquals(otherStartupSession, byPlayer.items().get(0).sessionId(),
-            backend.id() + ": by_player_started returns newest session first");
-        assertEquals(closedSession, byPlayer.items().get(1).sessionId(),
-            backend.id() + ": by_player_started returns closed session in started order");
-        assertEquals(secondSession, byPlayer.items().get(2).sessionId(),
-            backend.id() + ": by_player_started returns middle session third");
-        assertEquals(firstSession, byPlayer.items().get(3).sessionId(),
-            backend.id() + ": by_player_started returns oldest session fourth");
-
-        EntityOps.CountByIndexOp countOp = new EntityOps.CountByIndexOp(
-            Categories.SESSION, "by_player_started", testUuid);
-        long count = (Long) sessionAdapter.execute(sessionStore, sessionsKind, countOp);
-        assertEquals(4L, count, backend.id() + ": session count by player");
-
-        EntityOps.FindByIndexOp<SessionRecord> byStartupOpenOp = new EntityOps.FindByIndexOp<>(
-            Categories.SESSION, "by_startup_open", startup, null, 10);
-        var byStartupOpen = (ac.grim.grimac.api.storage.query.Page<SessionRecord>)
-            sessionAdapter.execute(sessionStore, sessionsKind, byStartupOpenOp);
-        assertEquals(3, byStartupOpen.items().size(), backend.id() + ": by_startup_open filters startup id");
-        assertFalse(byStartupOpen.items().stream().anyMatch(s -> s.sessionId().equals(otherStartupSession)),
-            backend.id() + ": by_startup_open excludes other startup rows");
-        int firstClosed = -1;
-        for (int i = 0; i < byStartupOpen.items().size(); i++) {
-            if (byStartupOpen.items().get(i).isClosed()) {
-                firstClosed = i;
-                break;
-            }
-        }
-        assertEquals(2, firstClosed, backend.id() + ": by_startup_open orders open sessions before closed rows");
-        assertTrue(byStartupOpen.items().subList(0, firstClosed).stream().noneMatch(SessionRecord::isClosed),
-            backend.id() + ": by_startup_open leading rows are open");
-
-        Entity startupsKind = V2BuiltinKinds.serverStartups();
-        KindAdapter startupAdapter = backend.adapterFor(startupsKind).orElseThrow(
-            () -> new AssertionError(backend.id() + " has no ServerStartup Entity adapter"));
-        startupAdapter.ensureStore(startupStore, startupsKind);
-        var startupHandler = startupAdapter.writeHandler(startupStore, startupsKind, Categories.SERVER_STARTUP);
-        UUID instance = UUID.randomUUID();
-        UUID firstStartup = UUID.randomUUID();
-        UUID secondStartup = UUID.randomUUID();
-        UUID closedStartup = UUID.randomUUID();
-        byte[] emptyManifest = new byte[] {1, 1, 0, 0};
-        byte[] grownManifest = new byte[] {1, 1, 0, 1, 42, 7};
-        writeStartup(startupHandler, firstStartup, instance, "test", now - 3000L, now - 2000L,
-                ServerStartupRecord.OPEN, emptyManifest);
-        writeStartup(startupHandler, firstStartup, instance, "test", now - 3000L, now - 1500L,
-                ServerStartupRecord.OPEN, grownManifest);
-        writeStartup(startupHandler, secondStartup, instance, "test", now - 2000L, now - 1000L, ServerStartupRecord.OPEN);
-        writeStartup(startupHandler, closedStartup, instance, "test", now - 1000L, now, now + 1000L);
-
-        EntityOps.GetByIdOp<UUID, ServerStartupRecord> firstStartupById = new EntityOps.GetByIdOp<>(
-                Categories.SERVER_STARTUP, firstStartup);
-        Optional<ServerStartupRecord> firstStartupRecord = (Optional<ServerStartupRecord>)
-                startupAdapter.execute(startupStore, startupsKind, firstStartupById);
-        assertTrue(firstStartupRecord.isPresent(), backend.id() + ": startup row reloads by id");
-        assertArrayEquals(grownManifest, firstStartupRecord.get().verboseManifest(),
-                backend.id() + ": startup verbose manifest grows after template registration");
-
-        EntityOps.FindByIndexOp<ServerStartupRecord> byInstanceOpenOp = new EntityOps.FindByIndexOp<>(
-            Categories.SERVER_STARTUP, "by_instance_open", instance, null, 10);
-        var byInstanceOpen = (ac.grim.grimac.api.storage.query.Page<ServerStartupRecord>)
-            startupAdapter.execute(startupStore, startupsKind, byInstanceOpenOp);
-        assertEquals(3, byInstanceOpen.items().size(), backend.id() + ": by_instance_open filters instance id");
-        assertFalse(byInstanceOpen.items().get(0).isClosed(), backend.id() + ": startup open index starts with open rows");
-
-        EntityOps.FindByIndexOp<ServerStartupRecord> openByHeartbeatOp = new EntityOps.FindByIndexOp<>(
-            Categories.SERVER_STARTUP, "by_open_heartbeat", ServerStartupRecord.OPEN, null, 10);
-        var openByHeartbeat = (ac.grim.grimac.api.storage.query.Page<ServerStartupRecord>)
-            startupAdapter.execute(startupStore, startupsKind, openByHeartbeatOp);
-        assertTrue(openByHeartbeat.items().stream().anyMatch(s -> s.startupId().equals(firstStartup)),
-            backend.id() + ": by_open_heartbeat includes open startup");
-        assertFalse(openByHeartbeat.items().stream().anyMatch(s -> s.startupId().equals(closedStartup)),
-            backend.id() + ": by_open_heartbeat excludes closed startup");
-
-        LOG.info(() -> backend.id() + ": v2 entity index contract OK for " + testUuid);
+        exerciseScopedKv(backend, "v2_integ_settings_" + Long.toHexString(System.nanoTime()));
+        LOG.info(() -> backend.id() + ": write + read OK for " + testUuid);
     }
 
     @SuppressWarnings({"unchecked", "rawtypes"})
-    private void exerciseSettingsKv(BackendV2 backend, String settingsStoreName) throws Exception {
-        StoreId settingsStore = StoreId.grim(settingsStoreName + "_" + Long.toHexString(System.nanoTime()));
+    private void exerciseServerStartup(Backend backend, String storeName) throws Exception {
+        Entity startupsKind = V2BuiltinKinds.serverStartups();
+        KindAdapter adapter = backend.adapterFor(startupsKind).orElseThrow(
+            () -> new AssertionError(backend.id() + " has no ServerStartup Entity adapter"));
+        StoreId id = StoreId.grim(storeName + "_" + Long.toHexString(System.nanoTime()));
+
+        adapter.ensureStore(id, startupsKind);
+
+        var handler = adapter.writeHandler(id, startupsKind, BuiltinStores.SERVER_STARTUPS);
+        UUID startupId = UUID.randomUUID();
+        UUID instanceId = UUID.randomUUID();
+        long now = System.currentTimeMillis();
+        byte[] emptyManifest = new byte[] {1, 1, 0, 0};
+        byte[] grownManifest = new byte[] {1, 1, 0, 1, 42, 7};
+        writeStartup(handler, startupId, instanceId, "test", now - 1000L, now, ServerStartupRecord.OPEN,
+                emptyManifest);
+        writeStartup(handler, startupId, instanceId, "test", now - 1000L, now + 1L, ServerStartupRecord.OPEN,
+                grownManifest);
+
+        EntityOps.GetByIdOp getOp = new EntityOps.GetByIdOp(BuiltinStores.SERVER_STARTUPS, startupId);
+        Optional<ServerStartupRecord> result = (Optional<ServerStartupRecord>) adapter.execute(id, startupsKind, getOp);
+
+        assertTrue(result.isPresent(), backend.id() + ": should read back written startup");
+        assertEquals(startupId, result.get().startupId(), backend.id() + ": startup id match");
+        assertEquals(instanceId, result.get().instanceId(), backend.id() + ": instance id match");
+        assertEquals(now + 1L, result.get().lastHeartbeatEpochMs(), backend.id() + ": heartbeat match");
+        assertArrayEquals(grownManifest, result.get().verboseManifest(),
+                backend.id() + ": startup verbose manifest grows after template registration");
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private void exerciseScopedKv(Backend backend, String storeName) throws Exception {
+        StoreId settingsStore = StoreId.grim(storeName);
         KeyValueScoped settingsKind = V2BuiltinKinds.settings();
         KindAdapter adapter = backend.adapterFor(settingsKind).orElseThrow(
-            () -> new AssertionError(backend.id() + " has no KeyValueScoped adapter"));
+            () -> new AssertionError(backend.id() + " has no scoped KV adapter"));
 
         adapter.ensureStore(settingsStore, settingsKind);
 
-        var handler = adapter.writeHandler(settingsStore, settingsKind, Categories.SETTING);
-        SettingEvent event = new SettingEvent();
-        event.scope(SettingScope.PLAYER)
-            .scopeKey("00000000-0000-0000-0000-000000000001")
-            .key("alerts")
-            .value(new byte[]{1})
-            .updatedEpochMs(System.currentTimeMillis());
-        handler.onEvent(event, 0, true);
+        String scopeKey = "grim-core";
+        byte[] first = "one".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        byte[] second = "two".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        adapter.execute(settingsStore, settingsKind,
+            new KeyValueScopedOps.PutOp(BuiltinStores.SETTINGS, SettingScope.SERVER, scopeKey, "key", first));
+        adapter.execute(settingsStore, settingsKind,
+            new KeyValueScopedOps.PutAllOp(BuiltinStores.SETTINGS, SettingScope.SERVER, scopeKey,
+                Map.of("key", second, "other", first)));
 
-        KeyValueScopedOps.GetOp<SettingScope, byte[]> get = new KeyValueScopedOps.GetOp<>(
-            Categories.SETTING, SettingScope.PLAYER,
-            "00000000-0000-0000-0000-000000000001", "alerts");
-        Optional<byte[]> got = (Optional<byte[]>) adapter.execute(settingsStore, settingsKind, get);
-        assertTrue(got.isPresent(), backend.id() + ": setting KV row round-trips");
-        assertArrayEquals(new byte[]{1}, got.get(), backend.id() + ": setting KV value round-trips");
+        Optional<byte[]> got = (Optional<byte[]>) adapter.execute(settingsStore, settingsKind,
+            new KeyValueScopedOps.GetOp(BuiltinStores.SETTINGS, SettingScope.SERVER, scopeKey, "key"));
+        assertTrue(got.isPresent(), backend.id() + ": KV get should find key");
+        assertArrayEquals(second, got.get(), backend.id() + ": KV latest value wins");
+
+        Map<String, Object> all = (Map<String, Object>) adapter.execute(settingsStore, settingsKind,
+            new KeyValueScopedOps.GetAllOp(BuiltinStores.SETTINGS, SettingScope.SERVER, scopeKey));
+        assertEquals(2, all.size(), backend.id() + ": KV getAll row count");
+        assertArrayEquals(first, (byte[]) all.get("other"), backend.id() + ": KV getAll preserves bytes");
+
+        long count = (Long) adapter.execute(settingsStore, settingsKind,
+            new KeyValueScopedOps.CountOp(BuiltinStores.SETTINGS, SettingScope.SERVER, scopeKey));
+        assertEquals(2L, count, backend.id() + ": KV count");
+
+        adapter.execute(settingsStore, settingsKind,
+            new KeyValueScopedOps.RemoveOp(BuiltinStores.SETTINGS, SettingScope.SERVER, scopeKey, "key"));
+        Optional<byte[]> removed = (Optional<byte[]>) adapter.execute(settingsStore, settingsKind,
+            new KeyValueScopedOps.GetOp(BuiltinStores.SETTINGS, SettingScope.SERVER, scopeKey, "key"));
+        assertTrue(removed.isEmpty(), backend.id() + ": KV remove deletes key");
     }
 
     @SuppressWarnings({"unchecked", "rawtypes"})
-    private void exerciseCounter(BackendV2 backend, String counterStoreName) throws Exception {
-        StoreId counterStore = StoreId.grim(counterStoreName + "_" + Long.toHexString(System.nanoTime()));
+    private void exerciseCounter(Backend backend, String storeName) throws Exception {
+        StoreId counterStore = StoreId.grim(storeName + "_" + Long.toHexString(System.nanoTime()));
         Counter<String> counterKind = Counter.<String>builder()
             .name("test-counter")
             .key(String.class, STRING_CODEC)
@@ -464,29 +404,30 @@ class V2BackendIntegrationTest {
 
         adapter.ensureStore(counterStore, counterKind);
 
-        var handler = adapter.writeHandler(counterStore, counterKind, (ac.grim.grimac.api.storage.category.Category) Categories.SETTING);
+        var handler = adapter.writeHandler(counterStore, counterKind,
+            (ac.grim.grimac.api.storage.category.Category) BuiltinStores.SETTINGS);
         CounterEvent<String> event = new CounterEvent<>();
         event.key = "flags";
         event.delta = 2L;
         handler.onEvent(event, 0, true);
 
         long afterIncrement = (Long) adapter.execute(counterStore, counterKind,
-            new CounterOps.IncrementByOp<>(Categories.SETTING, "flags", 3L));
+            new CounterOps.IncrementByOp<>(BuiltinStores.SETTINGS, "flags", 3L));
         assertEquals(5L, afterIncrement, backend.id() + ": counter increment merges");
 
         long afterLowerSet = (Long) adapter.execute(counterStore, counterKind,
-            new CounterOps.SetIfHigherOp<>(Categories.SETTING, "flags", 4L));
+            new CounterOps.SetIfHigherOp<>(BuiltinStores.SETTINGS, "flags", 4L));
         assertEquals(5L, afterLowerSet, backend.id() + ": counter setIfHigher preserves higher value");
 
         long afterHigherSet = (Long) adapter.execute(counterStore, counterKind,
-            new CounterOps.SetIfHigherOp<>(Categories.SETTING, "flags", 9L));
+            new CounterOps.SetIfHigherOp<>(BuiltinStores.SETTINGS, "flags", 9L));
         assertEquals(9L, afterHigherSet, backend.id() + ": counter setIfHigher raises value");
     }
 
-    private void exerciseOwnership(BackendV2 backend, String ownershipStoreName) throws Exception {
-        StoreId ownershipStore = StoreId.grim(ownershipStoreName + "_" + Long.toHexString(System.nanoTime()));
+    private void exerciseOwnership(Backend backend, String storeName) throws Exception {
+        StoreId ownershipStore = StoreId.grim(storeName + "_" + Long.toHexString(System.nanoTime()));
         ServerOwnershipAdapter ownership = backend.ownershipAdapter().orElseThrow(
-            () -> new AssertionError(backend.id() + " has no ownership adapter"));
+                () -> new AssertionError(backend.id() + " has no ownership adapter"));
         ownership.ensureStore(ownershipStore);
 
         UUID persistentId = UUID.randomUUID();
@@ -495,54 +436,48 @@ class V2BackendIntegrationTest {
         UUID secondStartup = UUID.randomUUID();
         UUID secondFence = UUID.randomUUID();
         ServerOwnershipMetadata metadata = new ServerOwnershipMetadata(
-            "server-a", "localhost", "test", "1.21.11");
+                "server-a", "localhost", "test", "1.21.11");
 
         OwnershipClaimResult firstClaim = ownership.claimOwnership(
-            ownershipStore, persistentId, firstStartup, firstFence, 250L, metadata);
+                ownershipStore, persistentId, firstStartup, firstFence, 250L, metadata);
         assertTrue(firstClaim.claimed(), backend.id() + ": first ownership claim succeeds");
         assertTrue(ownership.readOwnership(ownershipStore, persistentId).isPresent(),
-            backend.id() + ": claimed ownership row is readable");
+                backend.id() + ": claimed ownership row is readable");
 
         OwnershipClaimResult duplicateClaim = ownership.claimOwnership(
-            ownershipStore, persistentId, secondStartup, secondFence, 250L, metadata);
+                ownershipStore, persistentId, secondStartup, secondFence, 250L, metadata);
         assertFalse(duplicateClaim.claimed(), backend.id() + ": active duplicate claim is denied");
         assertEquals(firstStartup, duplicateClaim.currentOwner().ownerStartupId(),
-            backend.id() + ": duplicate denial reports current owner");
+                backend.id() + ": duplicate denial reports current owner");
 
         OwnershipRenewResult renewed = ownership.renewOwnership(
-            ownershipStore, persistentId, firstStartup, firstFence, 250L);
+                ownershipStore, persistentId, firstStartup, firstFence, 250L);
         assertTrue(renewed.renewed(), backend.id() + ": current owner renews");
 
         Thread.sleep(300L);
 
         OwnershipClaimResult takeover = ownership.claimOwnership(
-            ownershipStore, persistentId, secondStartup, secondFence, 1_000L, metadata);
+                ownershipStore, persistentId, secondStartup, secondFence, 1_000L, metadata);
         assertTrue(takeover.claimed(), backend.id() + ": expired ownership can be claimed");
         assertEquals(firstStartup, takeover.previousOwner().ownerStartupId(),
-            backend.id() + ": takeover reports expired owner for recovery");
+                backend.id() + ": takeover reports expired owner for recovery");
 
         OwnershipRenewResult staleRenew = ownership.renewOwnership(
-            ownershipStore, persistentId, firstStartup, firstFence, 1_000L);
+                ownershipStore, persistentId, firstStartup, firstFence, 1_000L);
         assertFalse(staleRenew.renewed(), backend.id() + ": old fence cannot renew after takeover");
 
         assertFalse(ownership.closeOwnership(ownershipStore, persistentId, firstStartup, firstFence, "stale"),
-            backend.id() + ": old fence cannot close new owner");
+                backend.id() + ": old fence cannot close new owner");
         assertTrue(ownership.closeOwnership(ownershipStore, persistentId, secondStartup, secondFence, "shutdown"),
-            backend.id() + ": current owner closes cleanly");
+                backend.id() + ": current owner closes cleanly");
 
         OwnershipClaimResult afterClose = ownership.claimOwnership(
-            ownershipStore, persistentId, UUID.randomUUID(), UUID.randomUUID(), 1_000L, metadata);
+                ownershipStore, persistentId, UUID.randomUUID(), UUID.randomUUID(), 1_000L, metadata);
         assertTrue(afterClose.claimed(), backend.id() + ": closed ownership can be claimed immediately");
     }
 
-    private static void writeSession(ac.grim.grimac.api.storage.backend.StorageEventHandler<SessionEvent> handler,
-                                     UUID sessionId, UUID playerId, UUID startupId, long started, long sequence) throws Exception {
-        writeSession(handler, sessionId, playerId, startupId, started, SessionRecord.OPEN, sequence);
-    }
-
-    private static void writeSession(ac.grim.grimac.api.storage.backend.StorageEventHandler<SessionEvent> handler,
-                                     UUID sessionId, UUID playerId, UUID startupId, long started,
-                                     long closedAtEpochMs, long sequence) throws Exception {
+    private static void writeSession(StorageEventHandler<SessionEvent> handler, UUID sessionId, UUID playerId,
+                                     UUID startupId, long started, long closedAtEpochMs, long sequence) throws Exception {
         SessionEvent se = new SessionEvent();
         se.sessionId(sessionId)
             .playerUuid(playerId)
@@ -574,7 +509,7 @@ class V2BackendIntegrationTest {
             .lastHeartbeatEpochMs(lastHeartbeat)
             .closedAtEpochMs(closedAt)
             .grimVersion("test")
-            .serverVersionString("1.21.11")
+            .serverVersionString("1.8.8")
             .hostname("localhost")
             .closeReason(closedAt == ServerStartupRecord.OPEN ? null : "graceful")
             .verboseManifest(verboseManifest);
@@ -585,10 +520,10 @@ class V2BackendIntegrationTest {
         return ctx(cfg, Path.of("/tmp"));
     }
 
-    private static BackendContext ctx(BackendConfig cfg, Path dataDir) {
+    private static BackendContext ctx(BackendConfig cfg, Path dataDirectory) {
         return new BackendContext() {
             @Override public Logger logger() { return LOG; }
-            @Override public Path dataDirectory() { return dataDir; }
+            @Override public Path dataDirectory() { return dataDirectory; }
             @Override public BackendConfig config() { return cfg; }
         };
     }

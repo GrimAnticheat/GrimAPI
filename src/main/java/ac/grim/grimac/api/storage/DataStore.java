@@ -1,21 +1,20 @@
 package ac.grim.grimac.api.storage;
 
+import ac.grim.grimac.api.storage.blob.BlobStore;
 import ac.grim.grimac.api.storage.category.Category;
 import ac.grim.grimac.api.storage.kind.Operation;
-import ac.grim.grimac.api.storage.query.DeleteCriteria;
-import ac.grim.grimac.api.storage.query.Page;
-import ac.grim.grimac.api.storage.query.Query;
+import ac.grim.grimac.api.storage.registry.StoreRegistry;
 import org.jetbrains.annotations.ApiStatus;
 import org.jetbrains.annotations.NotNull;
 
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletionStage;
 import java.util.function.Consumer;
 
 /**
  * Top-level storage facade. Built from a {@code DataStoreConfig} by the host
- * platform's wiring code; consumed by the command / alerts / history surface
- * and, eventually, extension sandbox handles.
+ * platform's wiring code; consumed by core services and extension handles.
  */
 @ApiStatus.Experimental
 public interface DataStore {
@@ -32,31 +31,21 @@ public interface DataStore {
     <E> void submit(@NotNull Category<E> cat, @NotNull Consumer<E> configurer);
 
     /**
-     * Asynchronous read. The {@code cat} argument is the routing key for the
-     * storage engine; the record type {@code R} comes from the {@link Query}.
+     * Execute a typed {@link Operation} constructed from a per-Kind Category
+     * subtype against the routed backend's {@link ac.grim.grimac.api.storage.backend.KindAdapter}.
      */
-    @NotNull <R> CompletionStage<Page<R>> query(@NotNull Category<?> cat, @NotNull Query<R> query);
+    <R> @NotNull CompletionStage<R> execute(@NotNull Operation<R> op);
 
-    /**
-     * Execute a V2 storage operation against the backend routed for the
-     * operation's category. Implemented by the shared datastore when V2
-     * backend routes are installed.
-     */
-    @NotNull
-    default <R> CompletionStage<R> execute(@NotNull Operation<R> op) {
-        throw new UnsupportedOperationException(
-                "execute(Operation) requires a V2-backed DataStoreImpl");
-    }
-
-    @NotNull <E> CompletionStage<Void> delete(@NotNull Category<E> cat, @NotNull DeleteCriteria criteria);
-
+    /** GDPR / player-data erasure across all registered stores carrying player data. */
     @NotNull CompletionStage<DeletionReport> forgetPlayer(@NotNull UUID uuid);
 
-    @NotNull CompletionStage<Long> countViolationsInSession(@NotNull UUID sessionId);
+    /** Optional configured {@link BlobStore} for arbitrary streaming binary storage. */
+    default @NotNull Optional<BlobStore> blobStore() {
+        return Optional.empty();
+    }
 
-    @NotNull CompletionStage<Long> countUniqueChecksInSession(@NotNull UUID sessionId);
-
-    @NotNull CompletionStage<Long> countSessionsByPlayer(@NotNull UUID player);
+    /** Registry of stores wired into this {@code DataStore}. */
+    @NotNull StoreRegistry registry();
 
     @NotNull DataStoreMetrics metrics();
 

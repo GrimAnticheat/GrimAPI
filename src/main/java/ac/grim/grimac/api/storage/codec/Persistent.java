@@ -11,7 +11,7 @@ import java.lang.annotation.Target;
  * Marks a record type as persistent. The codec generator scans
  * {@code @Persistent} records for field-role annotations
  * ({@link Id}, {@link Partition}, {@link Timestamp}, {@link Indexed},
- * {@link Searchable}, {@link Value}) and produces a fast encoder/decoder
+ * {@link Value}) and produces a fast encoder/decoder
  * per target backend format.
  */
 @ApiStatus.Experimental

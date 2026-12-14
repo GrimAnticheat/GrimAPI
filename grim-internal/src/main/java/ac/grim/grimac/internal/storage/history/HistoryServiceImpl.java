@@ -1,7 +1,7 @@
 package ac.grim.grimac.internal.storage.history;
 
 import ac.grim.grimac.api.storage.DataStore;
-import ac.grim.grimac.api.storage.category.Categories;
+import ac.grim.grimac.api.storage.category.BuiltinStores;
 import ac.grim.grimac.api.storage.category.Category;
 import ac.grim.grimac.api.storage.category.EventStreamCategory;
 import ac.grim.grimac.api.storage.event.ServerStartupEvent;
@@ -15,10 +15,10 @@ import ac.grim.grimac.api.storage.history.ViolationEntry;
 import ac.grim.grimac.api.storage.kind.ops.EntityOps;
 import ac.grim.grimac.api.storage.model.ServerStartupRecord;
 import ac.grim.grimac.api.storage.model.SessionRecord;
+import ac.grim.grimac.api.storage.model.VerboseFormat;
 import ac.grim.grimac.api.storage.model.ViolationRecord;
 import ac.grim.grimac.api.storage.query.Cursor;
 import ac.grim.grimac.api.storage.query.Page;
-import ac.grim.grimac.api.storage.query.Queries;
 import ac.grim.grimac.api.storage.verbose.Verbose;
 import ac.grim.grimac.api.storage.verbose.VerboseBuf;
 import ac.grim.grimac.api.storage.verbose.VerboseFormatter;
@@ -36,25 +36,21 @@ import org.jetbrains.annotations.Nullable;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.HashMap;
-import java.util.LinkedHashSet;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * {@link HistoryService} implementation that walks the {@link DataStore} via
- * the public query surface and returns pure data records. Rendering to chat
- * components is a concern of the host plugin.
- * <p>
- * {@link #listSessions} returns page-local ordinals cheaply; {@link
- * #listSessionsPaged} recomputes the global chronological ordinal via a
- * {@code countSessions} query so Session 1 is always the player's very first
- * session across their whole history, regardless of which page it appears on.
+ * {@link HistoryService} implementation backed by {@link DataStore#execute}
+ * and {@link BuiltinStores}.
  */
 @ApiStatus.Internal
 public final class HistoryServiceImpl implements HistoryService {
@@ -63,14 +59,8 @@ public final class HistoryServiceImpl implements HistoryService {
     private final CheckRegistry checks;
     private final int defaultPageSize;
     private final long defaultGroupIntervalMs;
-    /**
-     * Optional v2 {@link EventStreamCategory} for violations. When set
-     * (post-Phase-1.4c wiring), the per-page violation-count batch uses
-     * {@code countMany} — one round-trip instead of N. When null, falls
-     * back to the legacy per-session loop.
-     */
-    private volatile @Nullable EventStreamCategory<ViolationEvent, ViolationRecord> v2Violations;
-    private volatile @Nullable Category<ServerStartupEvent> v2Startups;
+    private volatile @NotNull EventStreamCategory<ViolationEvent, ViolationRecord> violationsCategory = BuiltinStores.VIOLATIONS;
+    private volatile @Nullable Category<ServerStartupEvent> startupsCategory;
     private volatile @Nullable VerboseRegistry verboseRegistry;
     private volatile StartupLiveness startupLiveness = startup -> !startup.isClosed();
     private final Map<UUID, ServerStartupRecord> startupCache = new ConcurrentHashMap<>();
@@ -91,28 +81,21 @@ public final class HistoryServiceImpl implements HistoryService {
         this.verboseRegistry = verboseRegistry;
     }
 
-    /**
-     * Install the v2 violations category. After installation the N+1 batch
-     * fix in {@code toSummaryPage} kicks in.
-     */
     public HistoryServiceImpl withV2Violations(@NotNull EventStreamCategory<ViolationEvent, ViolationRecord> v2) {
-        this.v2Violations = v2;
+        this.violationsCategory = v2;
         return this;
     }
 
-    /** Install the v2 server-startup category for startup metadata resolution. */
     public HistoryServiceImpl withV2Startups(@NotNull Category<ServerStartupEvent> v2) {
-        this.v2Startups = v2;
+        this.startupsCategory = v2;
         return this;
     }
 
-    /** Install the binary verbose registry used by history rendering. */
     public HistoryServiceImpl withVerboseRegistry(@NotNull VerboseRegistry registry) {
         this.verboseRegistry = registry;
         return this;
     }
 
-    /** Install the startup lease liveness check used by history rendering. */
     public HistoryServiceImpl withStartupLiveness(@NotNull StartupLiveness startupLiveness) {
         this.startupLiveness = startupLiveness;
         return this;
@@ -122,29 +105,22 @@ public final class HistoryServiceImpl implements HistoryService {
     public @NotNull CompletionStage<@NotNull Page<SessionSummary>> listSessions(
             @NotNull UUID player, @Nullable Cursor cursor, int pageSize) {
         int ps = pageSize > 0 ? pageSize : defaultPageSize;
-        // Session ordinals are GLOBAL chronological — Session 1 = the player's
-        // very first session, Session K = their most recent. Needs countSessions
-        // to know where this page's slice sits in the global ordering.
-        return store.countSessionsByPlayer(player).thenCompose(total ->
-                store.query(Categories.SESSION, Queries.listSessionsByPlayer(player, ps, cursor))
-                        .thenCompose(p -> toSummaryPage(p, total, 0 /* unknown sessions-before; see listSessionsPaged */)));
+        return countSessions(player).thenCompose(total ->
+                store.execute(BuiltinStores.SESSIONS.findByIndex("by_player_started", player, cursor, ps))
+                        .thenCompose(p -> toSummaryPage(p, total, 0)));
     }
 
-    /**
-     * Page-indexed variant that knows exactly where in the global list this page
-     * sits, so ordinals on returned summaries are always correct.
-     */
     public @NotNull CompletionStage<@NotNull Page<SessionSummary>> listSessionsPaged(
             @NotNull UUID player, int pageIndex1Based, int pageSize) {
         int ps = pageSize > 0 ? pageSize : defaultPageSize;
         int page = Math.max(1, pageIndex1Based);
-        return store.countSessionsByPlayer(player).thenCompose(total -> {
+        return countSessions(player).thenCompose(total -> {
             long sessionsBefore = (long) (page - 1) * ps;
             if (sessionsBefore >= total) {
                 return CompletableFuture.completedStage(new Page<>(List.of(), null));
             }
             return advanceCursor(player, page, ps).thenCompose(cursor ->
-                    store.query(Categories.SESSION, Queries.listSessionsByPlayer(player, ps, cursor))
+                    store.execute(BuiltinStores.SESSIONS.findByIndex("by_player_started", player, cursor, ps))
                             .thenCompose(p -> toSummaryPage(p, total, sessionsBefore)));
         });
     }
@@ -153,9 +129,9 @@ public final class HistoryServiceImpl implements HistoryService {
         if (pageIndex1Based <= 1) return CompletableFuture.completedStage(null);
         CompletionStage<Cursor> cur = CompletableFuture.completedStage(null);
         for (int i = 1; i < pageIndex1Based; i++) {
-            cur = cur.thenCompose(c -> store.query(Categories.SESSION,
-                            Queries.listSessionsByPlayer(player, pageSize, c))
-                    .thenApply(Page::nextCursor));
+            cur = cur.thenCompose(c ->
+                    store.execute(BuiltinStores.SESSIONS.findByIndex("by_player_started", player, c, pageSize))
+                            .thenApply(Page::nextCursor));
         }
         return cur;
     }
@@ -165,25 +141,12 @@ public final class HistoryServiceImpl implements HistoryService {
         if (sessions.isEmpty()) {
             return CompletableFuture.completedFuture(new Page<>(List.of(), page.nextCursor()));
         }
-        return resolveStartups(sessions).thenCompose(startups -> {
-            EventStreamCategory<ViolationEvent, ViolationRecord> v2 = this.v2Violations;
-            if (v2 != null) {
-                return toSummaryPageV2(v2, sessions, startups, page.nextCursor(), total, sessionsBefore);
-            }
-            return toSummaryPageLegacy(sessions, startups, page.nextCursor(), total, sessionsBefore);
-        });
+        return resolveStartups(sessions).thenCompose(startups ->
+                toSummaryPageBatched(violationsCategory, sessions, startups, page.nextCursor(), total, sessionsBefore));
     }
 
-    /**
-     * N+1-killing path: one {@code countMany} for all session-on-page
-     * violation counts, plus per-session unique-check counts in parallel
-     * (single fan-out, all sessions in flight at once). Once the design
-     * adds {@code countDistinctMany}, the unique-checks call also collapses
-     * to a single round-trip.
-     */
-    @SuppressWarnings("unchecked")
-    private CompletionStage<Page<SessionSummary>> toSummaryPageV2(
-            @NotNull EventStreamCategory<ViolationEvent, ViolationRecord> v2,
+    private CompletionStage<Page<SessionSummary>> toSummaryPageBatched(
+            @NotNull EventStreamCategory<ViolationEvent, ViolationRecord> violations,
             @NotNull List<SessionRecord> sessions,
             @NotNull Map<UUID, ServerStartupRecord> startups,
             @Nullable Cursor nextCursor,
@@ -192,18 +155,13 @@ public final class HistoryServiceImpl implements HistoryService {
         List<UUID> sessionIds = new ArrayList<>(sessions.size());
         for (SessionRecord s : sessions) sessionIds.add(s.sessionId());
 
-        CompletionStage<Map<UUID, Long>> countsByIdStage =
-            (CompletionStage<Map<UUID, Long>>) (CompletionStage<?>)
-                store.execute(v2.countMany("session_id", sessionIds));
-
-        return countsByIdStage.thenCompose(countsById -> {
+        return store.execute(violations.countMany("session_id", sessionIds)).thenCompose(countsById -> {
             SessionSummary[] out = new SessionSummary[sessions.size()];
             @SuppressWarnings("unchecked")
             CompletionStage<Long>[] uniqueStages = new CompletionStage[sessions.size()];
             for (int i = 0; i < sessions.size(); i++) {
                 UUID sid = sessions.get(i).sessionId();
-                uniqueStages[i] = (CompletionStage<Long>) (CompletionStage<?>)
-                    store.execute(v2.countDistinct("session_id", sid, "check_id"));
+                uniqueStages[i] = store.execute(violations.countDistinct("session_id", sid, "check_id"));
             }
             CompletionStage<Void> all = CompletableFuture.completedStage(null);
             for (int i = 0; i < sessions.size(); i++) {
@@ -213,7 +171,7 @@ public final class HistoryServiceImpl implements HistoryService {
                 long violationCount = countsById.getOrDefault(s.sessionId(), 0L);
                 CompletionStage<Long> uniqueStage = uniqueStages[i];
                 all = all.thenCombine(uniqueStage, (v, unique) -> {
-                    out[slot] = toSummary(s, startups.get(s.startupId()), ordinal, violationCount, unique.intValue());
+                    out[slot] = toSummary(s, startupOf(startups, s), ordinal, violationCount, unique.intValue());
                     return null;
                 });
             }
@@ -221,26 +179,9 @@ public final class HistoryServiceImpl implements HistoryService {
         });
     }
 
-    /** Legacy per-session sequential count path; retained as the fallback. */
-    @SuppressWarnings({"deprecation", "removal"})
-    private CompletionStage<Page<SessionSummary>> toSummaryPageLegacy(
-            @NotNull List<SessionRecord> sessions,
-            @NotNull Map<UUID, ServerStartupRecord> startups,
-            @Nullable Cursor nextCursor,
-            long total,
-            long sessionsBefore) {
-        SessionSummary[] out = new SessionSummary[sessions.size()];
-        CompletionStage<Void> chain = CompletableFuture.completedStage(null);
-        for (int i = 0; i < sessions.size(); i++) {
-            SessionRecord s = sessions.get(i);
-            int ordinal = (int) (total - sessionsBefore - i);
-            int slot = i;
-            chain = chain.thenCompose(v -> store.countViolationsInSession(s.sessionId())
-                    .thenCompose(count -> store.countUniqueChecksInSession(s.sessionId())
-                            .thenAccept(unique -> out[slot] =
-                                    toSummary(s, startups.get(s.startupId()), ordinal, count, unique.intValue()))));
-        }
-        return chain.thenApply(v -> new Page<>(List.of(out), nextCursor));
+    private static @Nullable ServerStartupRecord startupOf(@NotNull Map<UUID, ServerStartupRecord> startups,
+                                                           @NotNull SessionRecord s) {
+        return s.startupId() == null ? null : startups.get(s.startupId());
     }
 
     private SessionSummary toSummary(
@@ -260,43 +201,33 @@ public final class HistoryServiceImpl implements HistoryService {
     @Override
     public @NotNull CompletionStage<@Nullable SessionDetail> getSessionDetail(
             @NotNull UUID player, @NotNull UUID sessionId) {
-        return store.query(Categories.SESSION, Queries.getSessionById(sessionId))
-                .thenCompose(sessionPage -> {
-                    if (sessionPage.items().isEmpty()) return CompletableFuture.completedStage(null);
-                    SessionRecord s = sessionPage.items().get(0);
+        return store.execute(BuiltinStores.SESSIONS.getById(sessionId))
+                .thenCompose(opt -> {
+                    if (opt.isEmpty()) return CompletableFuture.completedStage(null);
+                    SessionRecord s = opt.get();
                     if (!s.playerUuid().equals(player)) return CompletableFuture.completedStage(null);
                     return resolveStartup(s).thenCompose(startup ->
-                            store.query(Categories.VIOLATION,
-                                            Queries.listViolationsInSession(sessionId, 10_000, null))
-                                    .thenApply(vPage -> toDetail(s, startup, vPage.items(), /*sessionOrdinal*/ 0)));
+                            store.execute(violationsCategory.page("session_id", sessionId, null, 10_000))
+                                    .thenApply(vPage -> toDetail(s, startup, vPage.items(), 0)));
                 });
     }
 
-    /**
-     * Detail-by-ordinal using GLOBAL chronological ordering — Session 1 is the
-     * player's very first session, Session K is their most recent. Computes the
-     * DESC-index from {@code total - ordinal} and fetches exactly the page
-     * containing that session.
-     */
     public @NotNull CompletionStage<@Nullable SessionDetail> getSessionDetailByOrdinal(
             @NotNull UUID player, int sessionOrdinal) {
         if (sessionOrdinal < 1) return CompletableFuture.completedStage(null);
-        return store.countSessionsByPlayer(player).thenCompose(total -> {
+        return countSessions(player).thenCompose(total -> {
             if (sessionOrdinal > total) return CompletableFuture.completedStage(null);
-            // descIndex: 0 = newest, (total - 1) = oldest. ordinal 1 = oldest → descIndex = total - 1.
             long descIndex = total - sessionOrdinal;
             int pageSize = Math.max(1, defaultPageSize);
             int pageIndex = (int) (descIndex / pageSize) + 1;
             int inPage = (int) (descIndex % pageSize);
             return advanceCursor(player, pageIndex, pageSize).thenCompose(cursor ->
-                    store.query(Categories.SESSION,
-                                    Queries.listSessionsByPlayer(player, pageSize, cursor))
+                    store.execute(BuiltinStores.SESSIONS.findByIndex("by_player_started", player, cursor, pageSize))
                             .thenCompose(p -> {
                                 if (inPage >= p.items().size()) return CompletableFuture.completedStage(null);
                                 SessionRecord s = p.items().get(inPage);
                                 return resolveStartup(s).thenCompose(startup ->
-                                        store.query(Categories.VIOLATION,
-                                                        Queries.listViolationsInSession(s.sessionId(), 10_000, null))
+                                        store.execute(violationsCategory.page("session_id", s.sessionId(), null, 10_000))
                                                 .thenApply(vPage -> toDetail(s, startup, vPage.items(), sessionOrdinal)));
                             }));
         });
@@ -304,7 +235,7 @@ public final class HistoryServiceImpl implements HistoryService {
 
     @Override
     public @NotNull CompletionStage<@NotNull Long> countSessions(@NotNull UUID player) {
-        return store.countSessionsByPlayer(player);
+        return store.execute(BuiltinStores.SESSIONS.countByIndex("by_player_started", player));
     }
 
     private SessionDetail toDetail(
@@ -317,7 +248,7 @@ public final class HistoryServiceImpl implements HistoryService {
 
         List<ViolationEntry> entries = new ArrayList<>(violations.size());
         Map<Long, Map<Integer, Integer>> bucketCounts = new LinkedHashMap<>();
-        java.util.Set<Integer> uniqueChecks = new java.util.LinkedHashSet<>();
+        Set<Integer> uniqueChecks = new LinkedHashSet<>();
         for (ViolationRecord v : violations) {
             long offset = v.occurredEpochMs() - start;
             String display = checks.displayFor(v.checkId())
@@ -363,7 +294,7 @@ public final class HistoryServiceImpl implements HistoryService {
 
     @SuppressWarnings("unchecked")
     private CompletionStage<Map<UUID, ServerStartupRecord>> resolveStartups(@NotNull List<SessionRecord> sessions) {
-        Category<ServerStartupEvent> cat = this.v2Startups;
+        Category<ServerStartupEvent> cat = this.startupsCategory;
         if (cat == null) return CompletableFuture.completedStage(Map.of());
 
         LinkedHashSet<UUID> missing = new LinkedHashSet<>();
@@ -372,7 +303,6 @@ public final class HistoryServiceImpl implements HistoryService {
             UUID id = s.startupId();
             if (id == null) continue;
             ServerStartupRecord cached = startupCache.get(id);
-            // Only closed rows are final; an open row must be re-read so a crash shows up.
             if (cached != null && cached.isClosed()) {
                 resolved.put(id, cached);
             } else {
@@ -395,7 +325,7 @@ public final class HistoryServiceImpl implements HistoryService {
 
     private CompletionStage<@Nullable ServerStartupRecord> resolveStartup(@NotNull SessionRecord session) {
         UUID startupId = session.startupId();
-        if (startupId == null || v2Startups == null) return CompletableFuture.completedStage(null);
+        if (startupId == null || startupsCategory == null) return CompletableFuture.completedStage(null);
         ServerStartupRecord cached = startupCache.get(startupId);
         if (cached != null && cached.isClosed()) return CompletableFuture.completedStage(cached);
         return resolveStartups(List.of(session)).thenApply(map -> map.get(startupId));
@@ -409,36 +339,30 @@ public final class HistoryServiceImpl implements HistoryService {
                 session.sessionId(), session.playerUuid(), session.serverName(), session.startedEpochMs(),
                 session.lastActivityEpochMs(), session.lastActivityEpochMs(), session.grimVersion(),
                 session.clientBrand(), session.clientVersion(), session.serverVersionString(), session.instanceId(),
-                session.startupId(), session.sessionBlobs());
+                session.startupId());
     }
 
-    private static @Nullable String serverName(
-            @NotNull SessionRecord session,
-            @Nullable ServerStartupRecord startup) {
+    private static @Nullable String serverName(@NotNull SessionRecord session, @Nullable ServerStartupRecord startup) {
         return startup != null ? startup.serverName() : session.serverName();
     }
 
-    private static @Nullable String grimVersion(
-            @NotNull SessionRecord session,
-            @Nullable ServerStartupRecord startup) {
+    private static @Nullable String grimVersion(@NotNull SessionRecord session, @Nullable ServerStartupRecord startup) {
         return startup != null ? startup.grimVersion() : session.grimVersion();
     }
 
-    private static @Nullable String serverVersion(
-            @NotNull SessionRecord session,
-            @Nullable ServerStartupRecord startup) {
+    private static @Nullable String serverVersion(@NotNull SessionRecord session, @Nullable ServerStartupRecord startup) {
         String startupVersion = startup == null ? null : startup.serverVersionString();
         return startupVersion != null ? startupVersion : session.serverVersionString();
     }
 
     @Nullable String renderVerbose(
             @Nullable byte[] verboseData,
-            @NotNull ac.grim.grimac.api.storage.model.VerboseFormat verboseFormat,
+            @NotNull VerboseFormat verboseFormat,
             @Nullable ServerStartupRecord startup,
             int checkId,
             @NotNull VerboseRenderContext ctx) {
         if (verboseData == null || verboseData.length == 0) return null;
-        if (verboseFormat == ac.grim.grimac.api.storage.model.VerboseFormat.TEXT) return renderText(verboseData);
+        if (verboseFormat == VerboseFormat.TEXT) return renderText(verboseData);
         VerboseManifest.Decoded manifest = startup == null ? null : decodedManifest(startup);
         if (manifest == null) return renderText(verboseData);
 
@@ -461,8 +385,6 @@ public final class HistoryServiceImpl implements HistoryService {
 
             VerboseSchema.Layout layout = safeLayout(registry, flavor, checkId, version);
             if (layout != null) {
-                // Rows written by other builds carry their display template in
-                // the stored layout; render through it when the tags resolve.
                 String template = layout.template();
                 if (template != null) {
                     String rendered = Verbose.renderStored(template, verboseData, ctx);
@@ -483,30 +405,23 @@ public final class HistoryServiceImpl implements HistoryService {
     private @Nullable VerboseManifest.Decoded decodedManifest(@NotNull ServerStartupRecord startup) {
         byte[] manifest = startup.verboseManifest();
         if (manifest == null || manifest.length == 0) return null;
-        // Manifests grow mid-startup as checks intern templates on first
-        // flag, so the cache is keyed by content hash as well as startup.
-        int manifestHash = java.util.Arrays.hashCode(manifest);
+        int manifestHash = Arrays.hashCode(manifest);
         CachedManifest cached = verboseManifestCache.get(startup.startupId());
         if (cached != null && cached.manifestHash() == manifestHash) return cached.decoded();
         VerboseManifest.Decoded decoded;
         try {
             decoded = VerboseManifest.decode(manifest);
         } catch (RuntimeException e) {
-            decoded = new VerboseManifest.Decoded(
-                    0, VerboseManifest.FLAVOR_UNKNOWN, Map.of(), false);
+            decoded = new VerboseManifest.Decoded(0, VerboseManifest.FLAVOR_UNKNOWN, Map.of(), false);
         }
         verboseManifestCache.put(startup.startupId(), new CachedManifest(manifestHash, decoded));
         return decoded;
     }
 
-    private record CachedManifest(int manifestHash, @NotNull VerboseManifest.Decoded decoded) {
-    }
+    private record CachedManifest(int manifestHash, @NotNull VerboseManifest.Decoded decoded) {}
 
     private static @Nullable VerboseFormatter safeFormatter(
-            @NotNull VerboseRegistry registry,
-            int flavor,
-            int checkId,
-            int version) {
+            @NotNull VerboseRegistry registry, int flavor, int checkId, int version) {
         try {
             return registry.codeFormatter(flavor, checkId, version);
         } catch (RuntimeException e) {
@@ -515,10 +430,7 @@ public final class HistoryServiceImpl implements HistoryService {
     }
 
     private static @Nullable VerboseSchema.Layout safeLayout(
-            @NotNull VerboseRegistry registry,
-            int flavor,
-            int checkId,
-            int version) {
+            @NotNull VerboseRegistry registry, int flavor, int checkId, int version) {
         try {
             return registry.layout(flavor, checkId, version);
         } catch (RuntimeException e) {

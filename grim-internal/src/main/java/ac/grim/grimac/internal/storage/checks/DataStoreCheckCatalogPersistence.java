@@ -1,10 +1,9 @@
 package ac.grim.grimac.internal.storage.checks;
 
 import ac.grim.grimac.api.storage.DataStore;
-import ac.grim.grimac.api.storage.category.Categories;
+import ac.grim.grimac.api.storage.category.BuiltinStores;
 import ac.grim.grimac.api.storage.check.CheckCatalogPersistence;
 import ac.grim.grimac.api.storage.check.CheckCatalogRow;
-import ac.grim.grimac.api.storage.kind.ops.EntityOps;
 import ac.grim.grimac.api.storage.model.CheckCatalogRecord;
 import org.jetbrains.annotations.ApiStatus;
 import org.jetbrains.annotations.NotNull;
@@ -13,6 +12,7 @@ import org.jetbrains.annotations.Nullable;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -21,7 +21,7 @@ import java.util.logging.Logger;
  * <p>
  * The existing catalog is loaded before construction. Subsequent inserts and
  * metadata updates update the local view synchronously, then persist an
- * idempotent {@link Categories#CHECK_CATALOG} write through the v2 operation
+ * idempotent {@link BuiltinStores#CHECK_CATALOG} write through the operation
  * path. This keeps check / verbose metadata registration out of backend-specific
  * JDBC writers and on the same routed storage plane as other v2 metadata.
  */
@@ -32,6 +32,9 @@ public final class DataStoreCheckCatalogPersistence implements CheckCatalogPersi
     private final @NotNull Logger logger;
     private final Map<String, CheckCatalogRow> byStableKey = new LinkedHashMap<>();
     private final Map<Integer, CheckCatalogRow> byId = new LinkedHashMap<>();
+    // A replacement row supersedes previous writes for the same key. Catalog operations
+    // execute in order on one writer even on providers supporting concurrent writers.
+    private final Map<String, CompletableFuture<Void>> writes = new LinkedHashMap<>();
     private int nextCheckId = 1;
 
     public DataStoreCheckCatalogPersistence(
@@ -125,13 +128,23 @@ public final class DataStoreCheckCatalogPersistence implements CheckCatalogPersi
                 row.description(),
                 row.introducedVersion(),
                 row.introducedAt());
+        CompletableFuture<Void> write;
         try {
-            store.execute(new EntityOps.UpsertOp<>(Categories.CHECK_CATALOG, record))
-                    .toCompletableFuture()
-                    .join();
+            write = store.execute(BuiltinStores.CHECK_CATALOG.upsert(record)).toCompletableFuture();
         } catch (RuntimeException e) {
-            logger.log(Level.WARNING,
-                    "[grim-datastore] failed to persist check-catalog row for " + row.stableKey(), e);
+            write = CompletableFuture.failedFuture(e);
         }
+        writes.put(row.stableKey(), write);
+        write.whenComplete((unused, failure) -> {
+            if (failure != null) {
+                logger.log(Level.WARNING,
+                        "[grim-datastore] failed to persist check-catalog row for " + row.stableKey(), failure);
+            }
+        });
+    }
+
+    /** Snapshot only catalog writes. A failed upsert must stop a repair based on stale rows. */
+    synchronized CompletableFuture<Void> pendingWrites() {
+        return CompletableFuture.allOf(writes.values().toArray(CompletableFuture[]::new));
     }
 }

@@ -1,7 +1,7 @@
 package ac.grim.grimac.internal.storage.verbose;
 
 import ac.grim.grimac.api.storage.DataStore;
-import ac.grim.grimac.api.storage.category.Categories;
+import ac.grim.grimac.api.storage.category.BuiltinStores;
 import ac.grim.grimac.api.storage.category.Category;
 import ac.grim.grimac.api.storage.event.VerboseSchemaEvent;
 import ac.grim.grimac.api.storage.kind.ops.EntityOps;
@@ -31,7 +31,7 @@ import java.util.logging.Logger;
 @ApiStatus.Internal
 public final class VerboseRegistryImpl implements VerboseRegistry {
 
-    private final @Nullable DataStore store;
+    private final @NotNull DataStore store;
     private final @NotNull CheckRegistry checks;
     private final int flavor;
     private final @NotNull Category<VerboseSchemaEvent> category;
@@ -52,15 +52,15 @@ public final class VerboseRegistryImpl implements VerboseRegistry {
     private boolean changePending;
 
     public VerboseRegistryImpl(
-            @Nullable DataStore store,
+            @NotNull DataStore store,
             @NotNull CheckRegistry checks,
             int flavor) {
-        this(store, checks, flavor, Categories.VERBOSE_SCHEMA,
+        this(store, checks, flavor, BuiltinStores.VERBOSE_SCHEMAS,
                 Logger.getLogger(VerboseRegistryImpl.class.getName()));
     }
 
     public VerboseRegistryImpl(
-            @Nullable DataStore store,
+            @NotNull DataStore store,
             @NotNull CheckRegistry checks,
             int flavor,
             @NotNull Category<VerboseSchemaEvent> category,
@@ -185,6 +185,7 @@ public final class VerboseRegistryImpl implements VerboseRegistry {
             byte @NotNull [] data,
             @NotNull VerboseRenderContext ctx) {
         if (stableKey.isEmpty() || data.length == 0) return "";
+
         try {
             VerboseFormatter formatter = formattersByStableKey.get(stableKey);
             if (formatter != null) {
@@ -194,19 +195,18 @@ public final class VerboseRegistryImpl implements VerboseRegistry {
             }
 
             VerboseSchema schema = schemasByStableKey.get(stableKey);
-            if (schema != null) {
-                StringBuilder rendered = new StringBuilder();
-                GenericVerboseReader.render(
-                        new VerboseSchema.Layout(schema.fields()),
-                        VerboseBuf.wrap(data),
-                        ctx,
-                        VerboseSink.into(rendered));
-                return rendered.toString();
-            }
+            if (schema == null) return "";
+
+            StringBuilder rendered = new StringBuilder();
+            GenericVerboseReader.render(
+                    new VerboseSchema.Layout(schema.fields()),
+                    VerboseBuf.wrap(data),
+                    ctx,
+                    VerboseSink.into(rendered));
+            return rendered.toString();
         } catch (Throwable ignored) {
             return "";
         }
-        return "";
     }
 
     @Override
@@ -307,7 +307,6 @@ public final class VerboseRegistryImpl implements VerboseRegistry {
             @NotNull VerboseSchema schema,
             @NotNull LayoutContent layout) {
         if (!isBinaryVersion(schema.version())) return InternResult.resolved(Optional.empty());
-        if (store == null) return InternResult.resolved(Optional.of(layout.decode()));
         String schemaKey = VerboseSchemaRecord.keyOf(flavor, checkId, schema.version());
         // loadRecord().join() may block the calling pool thread on first resolution; amortized once per schema.
         RecordLookup existing = loadRecord(schemaKey);
@@ -378,7 +377,6 @@ public final class VerboseRegistryImpl implements VerboseRegistry {
 
     @SuppressWarnings("unchecked")
     private @NotNull RecordLookup loadRecord(@NotNull String schemaKey) {
-        if (store == null) return RecordLookup.failure();
         try {
             CompletionStage<Optional<VerboseSchemaRecord>> stage =
                     (CompletionStage<Optional<VerboseSchemaRecord>>) (CompletionStage<?>)

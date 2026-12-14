@@ -13,7 +13,7 @@ import java.util.EnumSet;
  * per setting" anti-pattern in {@code grim_settings}.
  *
  * <p><b>Key grammar (portable across backends):</b> keys must be non-empty
- * strings of any UTF-8 characters except literal {@code .} and may not
+ * strings of any UTF-8 characters except NUL and literal {@code .} and may not
  * start with {@code $}. The restriction is driven by the Mongo adapter's
  * {@code $set: {"values.<key>": ...}} field-path syntax (Mongo treats
  * {@code .} as a path separator and reserves {@code $} as an operator
@@ -34,6 +34,15 @@ public record KeyValueScoped<S, V>(
         @NotNull EnumSet<Capability> requiredCapabilities,
         @NotNull EnumSet<Capability> optionalCapabilities)
         implements DataKind<KeyValueEvent<S, V>, KeyValueRecord<S, V>> {
+
+    /** Validate a single map entry name before any part of an operation is applied. */
+    public static @NotNull String validateKey(@NotNull String key) {
+        if (key.isEmpty()) throw new IllegalArgumentException("KV key must be non-empty");
+        if (key.indexOf('.') >= 0) throw new IllegalArgumentException("KV key may not contain '.'");
+        if (key.startsWith("$")) throw new IllegalArgumentException("KV key may not start with '$'");
+        if (key.indexOf('\0') >= 0) throw new IllegalArgumentException("KV key may not contain NUL");
+        return key;
+    }
 
     public KeyValueScoped {
         requiredCapabilities = EnumSet.copyOf(requiredCapabilities);
@@ -83,6 +92,10 @@ public record KeyValueScoped<S, V>(
             if (name == null) throw new IllegalStateException("name");
             if (scopeType == null) throw new IllegalStateException("scope");
             if (valueType == null || valueCodec == null) throw new IllegalStateException("value");
+            if (valueType != byte[].class && valueType != String.class) {
+                throw new IllegalArgumentException(
+                        "KeyValueScoped only supports byte[] and String values (got " + valueType.getName() + ")");
+            }
             return new KeyValueScoped<>(name, scopeType, valueType, valueCodec, required, optional);
         }
     }

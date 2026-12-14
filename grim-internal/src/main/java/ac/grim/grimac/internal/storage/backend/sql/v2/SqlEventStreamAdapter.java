@@ -1,8 +1,10 @@
 package ac.grim.grimac.internal.storage.backend.sql.v2;
 
+import ac.grim.grimac.internal.storage.core.WriteGuard;
 import ac.grim.grimac.api.storage.backend.BackendException;
 import ac.grim.grimac.api.storage.backend.KindAdapter;
 import ac.grim.grimac.api.storage.backend.StorageEventHandler;
+import ac.grim.grimac.internal.storage.core.BufferedWriteHandler;
 import ac.grim.grimac.api.storage.category.Capability;
 import ac.grim.grimac.api.storage.category.Category;
 import ac.grim.grimac.api.storage.codec.EncodeShape;
@@ -17,6 +19,7 @@ import ac.grim.grimac.api.storage.query.Page;
 import ac.grim.grimac.api.storage.registry.Migration;
 import ac.grim.grimac.api.storage.registry.StoreId;
 import ac.grim.grimac.internal.storage.backend.sql.v2.dialect.SqlDialect;
+import ac.grim.grimac.internal.storage.retention.DeleteOlderThanOp;
 import ac.grim.grimac.internal.storage.util.UuidCodec;
 import ac.grim.grimac.internal.storage.util.UuidV7;
 import org.jetbrains.annotations.ApiStatus;
@@ -52,16 +55,25 @@ import java.util.logging.Logger;
 @ApiStatus.Internal
 public final class SqlEventStreamAdapter implements KindAdapter<EventStream<?, ?>> {
 
-    private static final int SQL_BATCH_SIZE = 256;
+    private final int batchFlushCap;
 
     private final @NotNull DataSource ds;
     private final @NotNull SqlDialect dialect;
+    private final boolean nativeUuid;
     private final @NotNull Logger logger;
 
     public SqlEventStreamAdapter(@NotNull DataSource ds, @NotNull SqlDialect dialect,
                                  @NotNull Logger logger) {
+        this(ds, dialect, logger, ac.grim.grimac.api.storage.config.WritePathConfig.defaults().batchSize());
+    }
+
+    public SqlEventStreamAdapter(@NotNull DataSource ds, @NotNull SqlDialect dialect,
+                                 @NotNull Logger logger, int batchFlushCap) {
+        if (batchFlushCap <= 0) throw new IllegalArgumentException("batchFlushCap");
+        this.batchFlushCap = batchFlushCap;
         this.ds = ds;
         this.dialect = dialect;
+        this.nativeUuid = "postgres".equals(dialect.name());
         this.logger = logger;
     }
 
@@ -71,28 +83,29 @@ public final class SqlEventStreamAdapter implements KindAdapter<EventStream<?, ?
     }
 
     @Override public @NotNull EnumSet<Capability> subcapabilities() {
-        return EnumSet.of(Capability.KIND_EVENT_STREAM);
+        return EnumSet.of(Capability.KIND_EVENT_STREAM, Capability.EVENT_STREAM_RANGE_BY_TIME);
     }
 
     @Override
     public void ensureStore(@NotNull StoreId id, @NotNull EventStream<?, ?> kind) throws BackendException {
         EncodeShape shape = kind.codec().shape();
-        String table = dialect.quoteIdentifier(id.name());
         try (Connection c = ds.getConnection(); Statement s = c.createStatement()) {
-            s.executeUpdate(createTableDdl(id.name(), shape));
-            // Add missing columns from legacy tables (same pattern as SqlEntityAdapter)
-            addMissingColumns(c, s, id.name(), shape);
-            maybeRebuildForUuidId(c, id.name(), kind, shape);
+            SchemaConnections.waitForever(c);
+            WriteGuard.verify();
+            s.executeUpdate(createTableDdl(id.physicalName(), shape));
+            SqlColumns.upgrade(s, dialect, id.physicalName(), shape, logger);
+            maybeRebuildForUuidId(c, id.physicalName(), kind, shape);
+            // An operator's composite index whose leading column is the partition (or timestamp)
+            // column serves the same reads, so the single-column default is only created without one.
+            CoveringIndexes existing = CoveringIndexes.read(c, dialect, id.physicalName(), logger);
             for (String partition : kind.partitionFields()) {
-                String idxName = "idx_" + id.name() + "_" + partition;
-                String createIdx = "CREATE INDEX IF NOT EXISTS " + dialect.quoteIdentifier(idxName)
-                    + " ON " + table + " (" + dialect.quoteIdentifier(partition) + ")";
-                try { s.executeUpdate(createIdx); } catch (SQLException ignore) {}
+                String idxName = StoreId.boundedIdentifier("idx_" + id.physicalName() + "_" + partition, 63);
+                existing.ensure(s, idxName, List.of(partition), false,
+                    dialect.createPlainIndexSql(id.physicalName(), idxName, List.of(partition)));
             }
-            String tsIdx = "idx_" + id.name() + "_ts";
-            String createTsIdx = "CREATE INDEX IF NOT EXISTS " + dialect.quoteIdentifier(tsIdx)
-                + " ON " + table + " (" + dialect.quoteIdentifier(kind.timestampField()) + ")";
-            try { s.executeUpdate(createTsIdx); } catch (SQLException ignore) {}
+            String tsIdx = StoreId.boundedIdentifier("idx_" + id.physicalName() + "_ts", 63);
+            existing.ensure(s, tsIdx, List.of(kind.timestampField()), false,
+                dialect.createPlainIndexSql(id.physicalName(), tsIdx, List.of(kind.timestampField())));
         } catch (SQLException e) {
             throw new BackendException("failed to ensure event stream table " + id, e);
         }
@@ -101,7 +114,8 @@ public final class SqlEventStreamAdapter implements KindAdapter<EventStream<?, ?
     @Override
     public void dropStore(@NotNull StoreId id, @NotNull EventStream<?, ?> kind) throws BackendException {
         try (Connection c = ds.getConnection(); Statement s = c.createStatement()) {
-            s.executeUpdate("DROP TABLE IF EXISTS " + dialect.quoteIdentifier(id.name()));
+            WriteGuard.verify();
+            s.executeUpdate("DROP TABLE IF EXISTS " + dialect.quoteIdentifier(id.physicalName()));
         } catch (SQLException e) {
             throw new BackendException("failed to drop event stream table " + id, e);
         }
@@ -111,7 +125,7 @@ public final class SqlEventStreamAdapter implements KindAdapter<EventStream<?, ?
     public <E> @NotNull StorageEventHandler<E> writeHandler(
             @NotNull StoreId id, @NotNull EventStream<?, ?> kind, @NotNull Category<E> category) {
         EncodeShape shape = kind.codec().shape();
-        String table = dialect.quoteIdentifier(id.name());
+        String table = dialect.quoteIdentifier(id.physicalName());
         StringBuilder cols = new StringBuilder();
         StringBuilder placeholders = new StringBuilder();
         for (int i = 0; i < shape.fields().size(); i++) {
@@ -135,6 +149,8 @@ public final class SqlEventStreamAdapter implements KindAdapter<EventStream<?, ?
             if (op instanceof EventStreamOps.CountDistinctOp c)     return (R) Long.valueOf(countDistinct(id, kind, c));
             if (op instanceof EventStreamOps.DeleteByPartitionOp d) { deleteByPartition(id, kind, d); return null; }
             if (op instanceof EventStreamOps.DeleteOlderThanOp d)   { deleteOlderThan(id, kind, d); return null; }
+            if (op instanceof DeleteOlderThanOp d)
+                return (R) Long.valueOf(SqlRetention.deleteOlderThan(ds, dialect, id.physicalName(), kind.codec().shape().idField(), d));
             throw new UnsupportedOperationException(
                 "SqlEventStreamAdapter does not handle " + op.getClass().getName());
         } catch (SQLException e) {
@@ -150,14 +166,14 @@ public final class SqlEventStreamAdapter implements KindAdapter<EventStream<?, ?
     // ============================== writeHandler ==============================
 
     @SuppressWarnings({"unchecked", "rawtypes"})
-    private final class EventStreamWriteHandler<E> implements StorageEventHandler<E> {
+    private final class EventStreamWriteHandler<E> extends BufferedWriteHandler<E, Object> {
         private final String insertSql;
         private final EventStream kind;
         private final EncodeShape shape;
         private final BsonCodec codec;
-        private final List<Object> pendingRecords = new ArrayList<>(SQL_BATCH_SIZE);
 
         EventStreamWriteHandler(String insertSql, EventStream<?, ?> kind, EncodeShape shape) {
+            super(batchFlushCap);
             this.insertSql = insertSql;
             this.kind = kind;
             this.shape = shape;
@@ -165,48 +181,31 @@ public final class SqlEventStreamAdapter implements KindAdapter<EventStream<?, ?
         }
 
         @Override
-        public void onEvent(E event, long sequence, boolean endOfBatch) throws BackendException {
-            Object record;
-            try {
-                record = kind.eventToRecord().apply(event);
-            } catch (RuntimeException e) {
-                throw new BackendException("event stream write failed", e);
-            }
-            try {
-                pendingRecords.add(record);
-                if (endOfBatch || pendingRecords.size() >= SQL_BATCH_SIZE) flushBatch();
-            } catch (Exception e) {
-                throw new BackendException("event stream write failed", e);
-            }
+        protected Object encode(E event) {
+            return kind.eventToRecord().apply(event);
         }
 
-        private void flushBatch() throws SQLException {
-            if (pendingRecords.isEmpty()) return;
+        @Override
+        protected void writeBatch(List<Object> pendingRecords) throws SQLException {
             try (Connection c = ds.getConnection()) {
-                boolean priorAutoCommit = c.getAutoCommit();
-                c.setAutoCommit(false);
-                try (PreparedStatement ps = c.prepareStatement(insertSql)) {
+                try (SqlTransaction tx = new SqlTransaction(c);
+                     PreparedStatement ps = c.prepareStatement(insertSql)) {
                     for (Object record : pendingRecords) {
                         bindRecord(ps, record);
                         ps.addBatch();
                     }
+                    WriteGuard.verify();
                     ps.executeBatch();
-                    c.commit();
-                } catch (SQLException | RuntimeException e) {
-                    try { c.rollback(); } catch (SQLException ignored) {}
-                    throw e;
-                } finally {
-                    c.setAutoCommit(priorAutoCommit);
+                    verifyLease();
+                    tx.commit();
                 }
-            } finally {
-                pendingRecords.clear();
             }
         }
 
         private void bindRecord(@NotNull PreparedStatement ps, @NotNull Object record) throws SQLException {
             int idx = 1;
             for (int i = 0; i < shape.fields().size(); i++) {
-                SqlBindings.bind(ps, idx++, shape.fields().get(i), codec.readField(record, i));
+                SqlBindings.bind(ps, idx++, shape.fields().get(i), codec.readField(record, i), nativeUuid);
             }
         }
     }
@@ -217,7 +216,7 @@ public final class SqlEventStreamAdapter implements KindAdapter<EventStream<?, ?
     private <R> Page<R> page(@NotNull StoreId id, @NotNull EventStream<?, ?> kind,
                              @NotNull EventStreamOps.PageOp<R> op) throws SQLException {
         EncodeShape shape = kind.codec().shape();
-        String table = dialect.quoteIdentifier(id.name());
+        String table = dialect.quoteIdentifier(id.physicalName());
         String tsCol = dialect.quoteIdentifier(kind.timestampField());
         String idCol = dialect.quoteIdentifier(shape.idField());
         String partCol = dialect.quoteIdentifier(op.partition());
@@ -243,13 +242,13 @@ public final class SqlEventStreamAdapter implements KindAdapter<EventStream<?, ?
         try (Connection c = ds.getConnection();
              PreparedStatement ps = c.prepareStatement(sql)) {
             int idx = 1;
-            SqlBindings.bind(ps, idx++, partField, op.key());
+            SqlBindings.bind(ps, idx++, partField, op.key(), nativeUuid);
             if (hasCursor) {
                 Cursors.Decoded d = Cursors.decode(op.cursor());
                 Object idValue = SqlBindings.bytesToId(idField, d.idBytes());
                 ps.setLong(idx++, d.orderedKey()); // ts >
                 ps.setLong(idx++, d.orderedKey()); // ts =
-                SqlBindings.bind(ps, idx++, idField, idValue); // id >
+                SqlBindings.bind(ps, idx++, idField, idValue, nativeUuid); // id >
             }
             ps.setInt(idx, op.pageSize() + 1);
             return readPageWithCursor(ps, kind, op.pageSize());
@@ -260,7 +259,7 @@ public final class SqlEventStreamAdapter implements KindAdapter<EventStream<?, ?
     private <R> Page<R> rangeByTime(@NotNull StoreId id, @NotNull EventStream<?, ?> kind,
                                     @NotNull EventStreamOps.RangeByTimeOp<R> op) throws SQLException {
         EncodeShape shape = kind.codec().shape();
-        String table = dialect.quoteIdentifier(id.name());
+        String table = dialect.quoteIdentifier(id.physicalName());
         String tsCol = dialect.quoteIdentifier(kind.timestampField());
         String idCol = dialect.quoteIdentifier(shape.idField());
         EncodeShape.FieldDef idField = fieldDef(shape, shape.idField());
@@ -289,7 +288,7 @@ public final class SqlEventStreamAdapter implements KindAdapter<EventStream<?, ?
                 Object idValue = SqlBindings.bytesToId(idField, d.idBytes());
                 ps.setLong(idx++, d.orderedKey()); // ts >
                 ps.setLong(idx++, d.orderedKey()); // ts =
-                SqlBindings.bind(ps, idx++, idField, idValue); // id >
+                SqlBindings.bind(ps, idx++, idField, idValue, nativeUuid); // id >
             }
             ps.setInt(idx, op.pageSize() + 1);
             return readPageWithCursor(ps, kind, op.pageSize());
@@ -298,13 +297,13 @@ public final class SqlEventStreamAdapter implements KindAdapter<EventStream<?, ?
 
     private long count(@NotNull StoreId id, @NotNull EventStream<?, ?> kind,
                        @NotNull EventStreamOps.CountOp op) throws SQLException {
-        String table = dialect.quoteIdentifier(id.name());
+        String table = dialect.quoteIdentifier(id.physicalName());
         String sql = "SELECT COUNT(*) FROM " + table
             + " WHERE " + dialect.quoteIdentifier(op.partition()) + " = ?";
         EncodeShape shape = kind.codec().shape();
         try (Connection c = ds.getConnection();
              PreparedStatement ps = c.prepareStatement(sql)) {
-            SqlBindings.bind(ps, 1, fieldDef(shape, op.partition()), op.key());
+            SqlBindings.bind(ps, 1, fieldDef(shape, op.partition()), op.key(), nativeUuid);
             try (ResultSet rs = ps.executeQuery()) {
                 return rs.next() ? rs.getLong(1) : 0L;
             }
@@ -317,7 +316,7 @@ public final class SqlEventStreamAdapter implements KindAdapter<EventStream<?, ?
         Collection<K> keys = op.keys();
         if (keys.isEmpty()) return Map.of();
         EncodeShape shape = kind.codec().shape();
-        String table = dialect.quoteIdentifier(id.name());
+        String table = dialect.quoteIdentifier(id.physicalName());
         String partCol = dialect.quoteIdentifier(op.partition());
         String placeholders = String.join(", ", keys.stream().map(k -> "?").toList());
         String sql = "SELECT " + partCol + ", COUNT(*) AS cnt FROM " + table
@@ -329,7 +328,7 @@ public final class SqlEventStreamAdapter implements KindAdapter<EventStream<?, ?
         try (Connection c = ds.getConnection();
              PreparedStatement ps = c.prepareStatement(sql)) {
             int idx = 1;
-            for (K k : keys) SqlBindings.bind(ps, idx++, partField, k);
+            for (K k : keys) SqlBindings.bind(ps, idx++, partField, k, nativeUuid);
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
                     @SuppressWarnings("unchecked")
@@ -343,13 +342,13 @@ public final class SqlEventStreamAdapter implements KindAdapter<EventStream<?, ?
 
     private long countDistinct(@NotNull StoreId id, @NotNull EventStream<?, ?> kind,
                                @NotNull EventStreamOps.CountDistinctOp op) throws SQLException {
-        String table = dialect.quoteIdentifier(id.name());
+        String table = dialect.quoteIdentifier(id.physicalName());
         String sql = "SELECT COUNT(DISTINCT " + dialect.quoteIdentifier(op.field()) + ") FROM " + table
             + " WHERE " + dialect.quoteIdentifier(op.partition()) + " = ?";
         EncodeShape shape = kind.codec().shape();
         try (Connection c = ds.getConnection();
              PreparedStatement ps = c.prepareStatement(sql)) {
-            SqlBindings.bind(ps, 1, fieldDef(shape, op.partition()), op.key());
+            SqlBindings.bind(ps, 1, fieldDef(shape, op.partition()), op.key(), nativeUuid);
             try (ResultSet rs = ps.executeQuery()) {
                 return rs.next() ? rs.getLong(1) : 0L;
             }
@@ -358,24 +357,26 @@ public final class SqlEventStreamAdapter implements KindAdapter<EventStream<?, ?
 
     private void deleteByPartition(@NotNull StoreId id, @NotNull EventStream<?, ?> kind,
                                    @NotNull EventStreamOps.DeleteByPartitionOp op) throws SQLException {
-        String table = dialect.quoteIdentifier(id.name());
+        String table = dialect.quoteIdentifier(id.physicalName());
         EncodeShape shape = kind.codec().shape();
         try (Connection c = ds.getConnection();
              PreparedStatement ps = c.prepareStatement(
                  "DELETE FROM " + table + " WHERE " + dialect.quoteIdentifier(op.partition()) + " = ?")) {
-            SqlBindings.bind(ps, 1, fieldDef(shape, op.partition()), op.key());
+            SqlBindings.bind(ps, 1, fieldDef(shape, op.partition()), op.key(), nativeUuid);
+            WriteGuard.verify();
             ps.executeUpdate();
         }
     }
 
     private void deleteOlderThan(@NotNull StoreId id, @NotNull EventStream<?, ?> kind,
                                  @NotNull EventStreamOps.DeleteOlderThanOp op) throws SQLException {
-        String table = dialect.quoteIdentifier(id.name());
+        String table = dialect.quoteIdentifier(id.physicalName());
         String tsField = dialect.quoteIdentifier(kind.timestampField());
         try (Connection c = ds.getConnection();
              PreparedStatement ps = c.prepareStatement(
                  "DELETE FROM " + table + " WHERE " + tsField + " < ?")) {
             ps.setLong(1, op.cutoffEpochMs());
+            WriteGuard.verify();
             ps.executeUpdate();
         }
     }
@@ -454,7 +455,7 @@ public final class SqlEventStreamAdapter implements KindAdapter<EventStream<?, ?
         EncodeShape.FieldDef idField = fieldDef(shape, shape.idField());
         if (idField.javaType() != UUID.class) return;
         if (!dialect.rebuildsUuidIdColumns()) return;
-        String actualType = columnType(c, tableName, idField.name());
+        String actualType = SqlColumns.types(c, dialect, tableName).get(idField.name());
         if (actualType == null || dialect.isBinaryColumnType(actualType)) return;
         rebuildForUuidId(c, tableName, kind, shape, idField, actualType);
     }
@@ -472,13 +473,8 @@ public final class SqlEventStreamAdapter implements KindAdapter<EventStream<?, ?
 
         // Columns not in the current shape (e.g. the legacy 'metadata'
         // column) are carried over verbatim so the rebuild drops no data.
-        Map<String, String> extras = new LinkedHashMap<>();
-        try (ResultSet cols = c.getMetaData().getColumns(null, null, tableName, null)) {
-            while (cols.next()) {
-                String name = cols.getString("COLUMN_NAME");
-                if (fieldDefOrNull(shape, name) == null) extras.put(name, cols.getString("TYPE_NAME"));
-            }
-        }
+        Map<String, String> extras = SqlColumns.types(c, dialect, tableName);
+        extras.keySet().removeIf(name -> fieldDefOrNull(shape, name) != null);
 
         StringBuilder ddl = new StringBuilder("CREATE TABLE ").append(tmp).append(" (");
         StringBuilder colList = new StringBuilder();
@@ -501,13 +497,9 @@ public final class SqlEventStreamAdapter implements KindAdapter<EventStream<?, ?
         ddl.append(')');
 
         long copied = 0;
-        long skipped = 0;
-        boolean priorAutoCommit = c.getAutoCommit();
-        c.setAutoCommit(false);
-        boolean committed = false;
-        try {
+        try (SqlTransaction tx = new SqlTransaction(c)) {
             try (Statement s = c.createStatement()) {
-                s.executeUpdate("DROP TABLE IF EXISTS " + tmp);
+                WriteGuard.verify();
                 s.executeUpdate(ddl.toString());
             }
             try (PreparedStatement sel = c.prepareStatement("SELECT " + colList + " FROM " + table);
@@ -517,7 +509,10 @@ public final class SqlEventStreamAdapter implements KindAdapter<EventStream<?, ?
                 int batched = 0;
                 while (rs.next()) {
                     UUID newId = rebuiltId(rs, kind.timestampField(), idField.name());
-                    if (newId == null) { skipped++; continue; }
+                    if (newId == null) {
+                        throw new SQLException("Cannot convert a legacy UUID in " + tableName
+                                + ". Repair the invalid id before retrying the upgrade.");
+                    }
                     int idx = 1;
                     for (String col : copyCols) {
                         if (col.equals(idField.name())) {
@@ -529,27 +524,24 @@ public final class SqlEventStreamAdapter implements KindAdapter<EventStream<?, ?
                     }
                     ins.addBatch();
                     copied++;
-                    if (++batched % 1024 == 0) ins.executeBatch();
+                    if (++batched % batchFlushCap == 0) {
+                        WriteGuard.verify();
+                        ins.executeBatch();
+                    }
                 }
+                WriteGuard.verify();
                 ins.executeBatch();
             }
             try (Statement s = c.createStatement()) {
+                WriteGuard.verify();
                 s.executeUpdate("DROP TABLE " + table);
+                WriteGuard.verify();
                 s.executeUpdate("ALTER TABLE " + tmp + " RENAME TO " + table);
             }
-            c.commit();
-            committed = true;
-        } finally {
-            if (!committed) {
-                try { c.rollback(); } catch (SQLException ignored) {}
-            }
-            c.setAutoCommit(priorAutoCommit);
+            tx.commit();
         }
         long copiedFinal = copied;
-        long skippedFinal = skipped;
-        logger.info(() -> "[v2-ensureStore] rebuilt " + tableName + ": " + copiedFinal
-            + " row(s) carried over" + (skippedFinal > 0
-                ? ", " + skippedFinal + " row(s) skipped (unreadable id)" : ""));
+        logger.info(() -> "[v2-ensureStore] rebuilt " + tableName + ": " + copiedFinal + " row(s) carried over");
     }
 
     /**
@@ -610,55 +602,6 @@ public final class SqlEventStreamAdapter implements KindAdapter<EventStream<?, ?
                                                                  @NotNull String fieldName) {
         for (EncodeShape.FieldDef f : shape.fields()) {
             if (f.name().equalsIgnoreCase(fieldName)) return f;
-        }
-        return null;
-    }
-
-    private void addMissingColumns(@NotNull Connection c, @NotNull java.sql.Statement s,
-                                   @NotNull String table, @NotNull EncodeShape shape) throws SQLException {
-        java.util.Map<String, String> existing = new java.util.HashMap<>();
-        try (java.sql.ResultSet cols = c.getMetaData().getColumns(null, null, table, null)) {
-            while (cols.next()) {
-                existing.put(
-                    cols.getString("COLUMN_NAME").toLowerCase(java.util.Locale.ROOT),
-                    cols.getString("TYPE_NAME"));
-            }
-        }
-        if (existing.isEmpty()) return;
-        for (EncodeShape.FieldDef f : shape.fields()) {
-            if (!existing.containsKey(f.name().toLowerCase(java.util.Locale.ROOT))) {
-                String alter = "ALTER TABLE " + dialect.quoteIdentifier(table)
-                    + " ADD COLUMN " + dialect.quoteIdentifier(f.name())
-                    + " " + dialect.columnTypeSql(f).replace(" NOT NULL", "");
-                logger.info(() -> "[v2-ensureStore] adding missing column: " + alter);
-                try { s.executeUpdate(alter); } catch (SQLException ignored) {}
-            }
-        }
-        for (EncodeShape.FieldDef f : shape.fields()) {
-            String actualTypeName = existing.get(f.name().toLowerCase(java.util.Locale.ROOT));
-            if (actualTypeName == null) continue;
-            for (String alter : dialect.convertColumnToBinarySql(table, f, actualTypeName)) {
-                logger.info(() -> "[v2-ensureStore] converting column to binary: " + alter);
-                try {
-                    s.executeUpdate(alter);
-                } catch (SQLException e) {
-                    String refreshedType = columnType(c, table, f.name());
-                    if (refreshedType == null || !dialect.isBinaryColumnType(refreshedType)) {
-                        throw e;
-                    }
-                }
-            }
-        }
-    }
-
-    private @Nullable String columnType(@NotNull Connection c, @NotNull String table,
-                                        @NotNull String column) throws SQLException {
-        try (java.sql.ResultSet cols = c.getMetaData().getColumns(null, null, table, null)) {
-            while (cols.next()) {
-                if (column.equalsIgnoreCase(cols.getString("COLUMN_NAME"))) {
-                    return cols.getString("TYPE_NAME");
-                }
-            }
         }
         return null;
     }

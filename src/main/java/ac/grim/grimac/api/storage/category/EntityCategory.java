@@ -18,6 +18,10 @@ public interface EntityCategory<ID, E, R> extends Category<E> {
 
     @NotNull Entity<ID, E, R> kind();
 
+    default @NotNull Operation<Void> upsert(@NotNull R record) {
+        return new EntityOps.UpsertOp<>(this, record);
+    }
+
     default @NotNull Operation<Optional<R>> getById(@NotNull ID id) {
         return new EntityOps.GetByIdOp<>(this, id);
     }
@@ -40,7 +44,21 @@ public interface EntityCategory<ID, E, R> extends Category<E> {
         return new EntityOps.DeleteByIdOp<>(this, id);
     }
 
+    default @NotNull Operation<Void> deleteByIndex(@NotNull String indexName, @NotNull Object key) {
+        return new EntityOps.DeleteByIndexOp(this, indexName, key);
+    }
+
     default @NotNull Operation<Long> countByIndex(@NotNull String indexName, @NotNull Object key) {
         return new EntityOps.CountByIndexOp(this, indexName, key);
+    }
+
+    default @NotNull Operation<Long> setIfSentinel(
+            @Nullable String indexName,
+            @NotNull Object key,
+            @NotNull String field,
+            @NotNull Object sentinel,
+            @Nullable Object value,
+            @Nullable String fromField) {
+        return new EntityOps.SetIfSentinelOp(this, indexName, key, field, sentinel, value, fromField);
     }
 }

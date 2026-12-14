@@ -23,14 +23,12 @@ public record EncodeShape(
         @Nullable String timestampField,
         @NotNull List<String> partitionFields,
         @NotNull List<String> indexedFields,
-        @NotNull List<String> searchableFields,
         @NotNull List<FieldDef> fields,
         int totalComponentCount) {
 
     public EncodeShape {
         partitionFields = List.copyOf(partitionFields);
         indexedFields = List.copyOf(indexedFields);
-        searchableFields = List.copyOf(searchableFields);
         fields = List.copyOf(fields);
         if (totalComponentCount < fields.size()) {
             throw new IllegalArgumentException(
@@ -43,35 +41,9 @@ public record EncodeShape(
             @NotNull Class<?> javaType,
             @NotNull FieldKind kind,
             boolean nullable,
-            @Nullable SearchType searchType,
-            int vectorDimension,
             int recordIndex,
             @NotNull MergeMode mergeMode,
             long sentinelValue) {
-
-        /**
-         * 8-arg constructor for callers that don't need the
-         * {@link MergeMode#PRESERVE_ON_NON_SENTINEL} sentinel value.
-         * Defaults to {@code sentinelValue = 0L} (the conventional
-         * "unset" value for epoch-ms longs).
-         */
-        public FieldDef(@NotNull String name, @NotNull Class<?> javaType, @NotNull FieldKind kind,
-                        boolean nullable, @Nullable SearchType searchType, int vectorDimension, int recordIndex,
-                        @NotNull MergeMode mergeMode) {
-            this(name, javaType, kind, nullable, searchType, vectorDimension, recordIndex, mergeMode, 0L);
-        }
-
-        /**
-         * Backwards-compatible constructor that defaults
-         * {@link MergeMode#OVERWRITE} and {@code sentinelValue = 0L}.
-         * Used by adapter-internal synthetic {@code FieldDef}s
-         * (e.g. the SQL prefix-pattern bind param) that never go
-         * through the codec introspection path.
-         */
-        public FieldDef(@NotNull String name, @NotNull Class<?> javaType, @NotNull FieldKind kind,
-                        boolean nullable, @Nullable SearchType searchType, int vectorDimension, int recordIndex) {
-            this(name, javaType, kind, nullable, searchType, vectorDimension, recordIndex, MergeMode.OVERWRITE, 0L);
-        }
 
         /**
          * Position of this persistent field in the record's full component

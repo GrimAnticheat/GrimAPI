@@ -1,20 +1,22 @@
 package ac.grim.grimac.internal.storage.migrate;
 
+import ac.grim.grimac.internal.storage.util.UuidCodec;
 import org.jetbrains.annotations.ApiStatus;
 import org.jetbrains.annotations.Nullable;
 
+import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
-import java.util.function.Consumer;
 
 /**
  * Streams legacy v0 ({@code grim_history_*}) tables in order of
@@ -25,12 +27,6 @@ import java.util.function.Consumer;
  * the same {@code grim_history_*} schema through three dialects (SQLite,
  * MySQL, PostgreSQL); the SQL in this class sticks to the portable subset
  * that all three parse identically.
- * <p>
- * Driver responsibility lives with the caller / host classpath. The running
- * Paper server that used the legacy stack must have the same JDBC driver on
- * its classpath that it did before cutover — if the driver is missing,
- * {@link #isLegacyStorePresent()} returns {@code false} (SQLException → null
- * presence) and migration cleanly no-ops rather than crashing Grim.
  */
 @ApiStatus.Internal
 public final class V0Reader {
@@ -49,7 +45,7 @@ public final class V0Reader {
         this.password = password;
     }
 
-    private Connection open() throws SQLException {
+    Connection open() throws SQLException {
         if (username == null && password == null) return DriverManager.getConnection(jdbcUrl);
         return DriverManager.getConnection(jdbcUrl, username, password);
     }
@@ -60,17 +56,15 @@ public final class V0Reader {
      * MySQL/Postgres case-folding and SQLite's case-sensitive identifiers both
      * match.
      */
-    public boolean isLegacyStorePresent() {
+    public boolean isLegacyStorePresent() throws SQLException {
         try (Connection c = open()) {
             DatabaseMetaData md = c.getMetaData();
-            try (ResultSet rs = md.getTables(null, null, "grim_history_violations", null)) {
-                if (rs.next()) return true;
+            try (ResultSet rs = md.getTables(c.getCatalog(), c.getSchema(), "%", new String[]{"TABLE"})) {
+                while (rs.next()) {
+                    if ("grim_history_violations".equalsIgnoreCase(rs.getString("TABLE_NAME"))) return true;
+                }
+                return false;
             }
-            try (ResultSet rs = md.getTables(null, null, "GRIM_HISTORY_VIOLATIONS", null)) {
-                return rs.next();
-            }
-        } catch (SQLException e) {
-            return false;
         }
     }
 
@@ -84,29 +78,54 @@ public final class V0Reader {
         return out;
     }
 
-    public long maxViolationId() throws SQLException {
-        try (Connection c = open();
-             PreparedStatement ps = c.prepareStatement("SELECT COALESCE(MAX(id), 0) FROM grim_history_violations");
-             ResultSet rs = ps.executeQuery()) {
-            return rs.next() ? rs.getLong(1) : 0L;
+    /** Bind resumable checkpoints to a source, without persisting its JDBC URL or credentials. */
+    UUID sourceId() throws SQLException {
+        try (Connection c = open(); Statement query = c.createStatement();
+             ResultSet rs = query.executeQuery("SELECT id, uuid, created_at FROM grim_history_violations ORDER BY id LIMIT 1")) {
+            String anchor = rs.next() ? rs.getLong(1) + "/" + parseLegacyUuid(rs.getBytes(2)) + "/" + rs.getLong(3) : "";
+            String location = jdbcUrl.split("[?]", 2)[0] + "#" + anchor;
+            return UUID.nameUUIDFromBytes(location.getBytes(StandardCharsets.UTF_8));
         }
     }
 
-    /**
-     * Stream violations with id &gt; {@code afterId}, ordered by
-     * {@code (player_uuid, created_at, id)}. Emits one {@link V0Violation} per row.
-     * Stops after {@code limit} rows so the caller can page + checkpoint between chunks.
-     */
-    public List<V0Violation> readChunk(long afterId, int limit) throws SQLException {
+    record Window(long highId, long rows) {}
+
+    Window window(long completedId) throws SQLException {
+        try (Connection c = open();
+             PreparedStatement ps = c.prepareStatement(
+                     "SELECT COALESCE(MAX(id), 0), COUNT(*) FROM grim_history_violations WHERE id > ?")) {
+            ps.setLong(1, completedId);
+            try (ResultSet rs = ps.executeQuery()) {
+                rs.next();
+                return new Window(rs.getLong(1), rs.getLong(2));
+            }
+        }
+    }
+
+    /** The ID window is fixed for the import. Seek by the full session reconstruction order within it. */
+    List<V0Violation> readChunk(long completedId, long highId, @Nullable V0Violation after, int limit)
+            throws SQLException {
+        String seek = after == null ? "" : " AND (uuid > ? OR (uuid = ? AND "
+                + "(created_at > ? OR (created_at = ? AND id > ?))))";
         List<V0Violation> out = new ArrayList<>(limit);
         try (Connection c = open();
              PreparedStatement ps = c.prepareStatement(
-                     "SELECT id, server_id, uuid, check_name_id, verbose, vl, created_at, "
+                     "SELECT id, server_id, uuid, check_name_id, v.verbose, vl, created_at, "
                              + "grim_version_id, client_brand_id, client_version_id, server_version_id "
-                             + "FROM grim_history_violations WHERE id > ? "
-                             + "ORDER BY uuid ASC, created_at ASC, id ASC LIMIT ?")) {
-            ps.setLong(1, afterId);
-            ps.setInt(2, limit);
+                             + "FROM grim_history_violations v WHERE id > ? AND id <= ?" + seek
+                             + " ORDER BY uuid ASC, created_at ASC, id ASC LIMIT ?")) {
+            ps.setLong(1, completedId);
+            ps.setLong(2, highId);
+            int i = 3;
+            if (after != null) {
+                byte[] uuid = UuidCodec.toBytes(after.playerUuid());
+                ps.setBytes(i++, uuid);
+                ps.setBytes(i++, uuid);
+                ps.setLong(i++, after.createdAtEpochMs());
+                ps.setLong(i++, after.createdAtEpochMs());
+                ps.setLong(i++, after.legacyId());
+            }
+            ps.setInt(i, limit);
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) out.add(mapRow(rs));
             }
@@ -114,25 +133,7 @@ public final class V0Reader {
         return out;
     }
 
-    /**
-     * Stream every violation in ascending (player_uuid, created_at, id) order without
-     * intermediate accumulation. The consumer decides when to batch-commit.
-     */
-    public void streamAll(Consumer<V0Violation> consumer) throws SQLException {
-        try (Connection c = open();
-             PreparedStatement ps = c.prepareStatement(
-                     "SELECT id, server_id, uuid, check_name_id, verbose, vl, created_at, "
-                             + "grim_version_id, client_brand_id, client_version_id, server_version_id "
-                             + "FROM grim_history_violations "
-                             + "ORDER BY uuid ASC, created_at ASC, id ASC")) {
-            ps.setFetchSize(1000);
-            try (ResultSet rs = ps.executeQuery()) {
-                while (rs.next()) consumer.accept(mapRow(rs));
-            }
-        }
-    }
-
-    private static V0Violation mapRow(ResultSet rs) throws SQLException {
+    static V0Violation mapRow(ResultSet rs) throws SQLException {
         long id = rs.getLong(1);
         int serverId = rs.getInt(2);
         UUID player = parseLegacyUuid(rs.getBytes(3));

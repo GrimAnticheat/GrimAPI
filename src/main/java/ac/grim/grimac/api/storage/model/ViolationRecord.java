@@ -17,14 +17,6 @@ import java.util.UUID;
  * the write path; its timestamp prefix gives storage engines a sortable,
  * globally unique tie-breaker while {@code occurredEpochMs} remains the event
  * time used for history ordering.
- * <p>
- * Field roles (see {@code .docs/storage-redesign/02-codec-and-codegen.md}):
- * id is the primary key; sessionId / playerUuid / checkId are partition keys
- * the EventStream's KindAdapter projects into Mongo timeseries {@code meta},
- * SQL partition columns, or Redis hash-tag fragments; occurredEpochMs is the
- * event time (encoded on disk as {@code occurred_at} to match the v6 schema
- * and the Mongo timeseries {@code timeField} contract); verbose is the
- * opaque, versioned-by-startup payload.
  */
 @ApiStatus.Experimental
 @Persistent
@@ -56,22 +48,31 @@ public record ViolationRecord(
         this(id, sessionId, playerUuid, checkId, vl, occurredEpochMs, verboseData, VerboseFormat.TEXT);
     }
 
-    public ViolationRecord(
+    /** Convenience factory encoding UTF-8 text verbose into {@link VerboseFormat#TEXT}. */
+    public static ViolationRecord withTextVerbose(
             UUID id,
             UUID sessionId,
             UUID playerUuid,
             int checkId,
             double vl,
             long occurredEpochMs,
-            @org.jetbrains.annotations.Nullable String verbose,
-            VerboseFormat verboseFormat) {
-        this(id, sessionId, playerUuid, checkId, vl, occurredEpochMs,
+            @org.jetbrains.annotations.Nullable String verbose) {
+        return new ViolationRecord(id, sessionId, playerUuid, checkId, vl, occurredEpochMs,
                 verbose == null ? null : verbose.getBytes(StandardCharsets.UTF_8),
-                verboseFormat);
+                VerboseFormat.TEXT);
     }
 
+    /**
+     * UTF-8 convenience accessor for {@link VerboseFormat#TEXT} rows. Returns
+     * {@code null} when no verbose payload was recorded; throws on binary
+     * formats that must be rendered through {@code VerboseFormatter}.
+     */
     public @org.jetbrains.annotations.Nullable String verbose() {
-        return verboseData == null ? null : new String(verboseData, StandardCharsets.UTF_8);
+        if (verboseData == null) return null;
+        if (verboseFormat != VerboseFormat.TEXT) {
+            throw new IllegalStateException(
+                    "verbose() is only valid for VerboseFormat.TEXT rows (got " + verboseFormat + ")");
+        }
+        return new String(verboseData, StandardCharsets.UTF_8);
     }
-
 }

@@ -1,11 +1,14 @@
 package ac.grim.grimac.internal.storage.backend.sql.v2;
 
+import ac.grim.grimac.internal.storage.core.WriteGuard;
 import ac.grim.grimac.api.storage.backend.BackendException;
 import ac.grim.grimac.api.storage.backend.KindAdapter;
 import ac.grim.grimac.api.storage.backend.StorageEventHandler;
+import ac.grim.grimac.internal.storage.core.BufferedWriteHandler;
 import ac.grim.grimac.api.storage.category.Capability;
 import ac.grim.grimac.api.storage.category.Category;
 import ac.grim.grimac.api.storage.codec.EncodeShape;
+import ac.grim.grimac.api.storage.codec.FieldKind;
 import ac.grim.grimac.api.storage.codec.MergeMode;
 import ac.grim.grimac.api.storage.kind.Entity;
 import ac.grim.grimac.api.storage.kind.IndexSpec;
@@ -18,6 +21,7 @@ import org.jetbrains.annotations.Nullable;
 import ac.grim.grimac.api.storage.registry.Migration;
 import ac.grim.grimac.api.storage.registry.StoreId;
 import ac.grim.grimac.internal.storage.backend.sql.v2.dialect.SqlDialect;
+import ac.grim.grimac.internal.storage.retention.DeleteOlderThanOp;
 import ac.grim.grimac.internal.storage.codec.bson.BsonCodec;
 import ac.grim.grimac.internal.storage.codec.bson.BsonCodecs;
 import org.jetbrains.annotations.ApiStatus;
@@ -109,15 +113,26 @@ import java.util.logging.Logger;
 @ApiStatus.Internal
 public final class SqlEntityAdapter implements KindAdapter<Entity<?, ?, ?>> {
 
-    private static final int SQL_BATCH_SIZE = 256;
+    private final int batchFlushCap;
 
     private final @NotNull DataSource ds;
     private final @NotNull SqlDialect dialect;
+    private final boolean nativeUuid;
     private final @NotNull Logger logger;
 
+    /** Tables whose case-insensitive index column already ignores case (see {@link SqlDialect#columnIgnoresCase}). */
+    private final java.util.Set<String> caseIgnoringColumns = java.util.concurrent.ConcurrentHashMap.newKeySet();
+
     public SqlEntityAdapter(@NotNull DataSource ds, @NotNull SqlDialect dialect, @NotNull Logger logger) {
+        this(ds, dialect, logger, ac.grim.grimac.api.storage.config.WritePathConfig.defaults().batchSize());
+    }
+
+    public SqlEntityAdapter(@NotNull DataSource ds, @NotNull SqlDialect dialect, @NotNull Logger logger, int batchFlushCap) {
+        if (batchFlushCap <= 0) throw new IllegalArgumentException("batchFlushCap");
+        this.batchFlushCap = batchFlushCap;
         this.ds = ds;
         this.dialect = dialect;
+        this.nativeUuid = "postgres".equals(dialect.name());
         this.logger = logger;
     }
 
@@ -134,27 +149,34 @@ public final class SqlEntityAdapter implements KindAdapter<Entity<?, ?, ?>> {
 
     @Override
     public void ensureStore(@NotNull StoreId id, @NotNull Entity<?, ?, ?> kind) throws BackendException {
-        String table = id.name();
+        String table = id.physicalName();
         EncodeShape shape = kind.codec().shape();
         try (Connection c = ds.getConnection(); Statement s = c.createStatement()) {
+            SchemaConnections.waitForever(c);
             String createTable = dialect.createTableSql(table, shape);
             logger.log(Level.FINE, () -> "ensureStore DDL: " + createTable);
+            WriteGuard.verify();
             s.executeUpdate(createTable);
 
-            // Schema evolution: if the table was created by an older
-            // version (e.g. the legacy backend) it may be missing
-            // columns that the current v2 EncodeShape declares. Add
-            // them non-destructively so the upsert/read paths work
-            // against both old and new rows.
-            addMissingColumns(c, s, table, shape);
+            SqlColumns.upgrade(s, dialect, table, shape, logger);
 
+            CoveringIndexes existing = CoveringIndexes.read(c, dialect, table, logger);
             for (IndexSpec spec : kind.secondaryIndexes()) {
                 String createIdx = dialect.createIndexSql(table, spec);
                 logger.log(Level.FINE, () -> "ensureStore DDL: " + createIdx);
-                try { s.executeUpdate(createIdx); }
-                catch (SQLException ignored) {
-                    // Index may already exist under a different name
-                    // (legacy layout). Swallow and continue.
+                // A case-insensitive prefix index is an expression index; only its own definition serves it.
+                if (spec.caseInsensitivePrefix()) {
+                    String column = stripDir(spec.fields().get(0));
+                    if (dialect.columnIgnoresCase(c, table, column)) {
+                        caseIgnoringColumns.add(table + "." + column);
+                    } else {
+                        caseIgnoringColumns.remove(table + "." + column);
+                    }
+                    existing.ensureUnchecked(s, spec.name(), spec.fields(), createIdx);
+                    String prefixIdx = dialect.prefixPatternIndexSql(table, spec);
+                    if (prefixIdx != null) existing.ensureUnchecked(s, spec.name() + "_prefix", spec.fields(), prefixIdx);
+                } else {
+                    existing.ensure(s, spec.name(), spec.fields(), spec.unique(), createIdx);
                 }
             }
         } catch (SQLException e) {
@@ -162,76 +184,13 @@ public final class SqlEntityAdapter implements KindAdapter<Entity<?, ?, ?>> {
         }
     }
 
-    /**
-     * Compare the table's actual columns (from DatabaseMetaData) against
-     * the EncodeShape's fields. For any field in the shape that doesn't
-     * exist as a column, issue ALTER TABLE ADD COLUMN. This lets v2
-     * ensureStore upgrade a legacy-created table without dropping data.
-     */
-    private void addMissingColumns(@NotNull Connection c, @NotNull Statement s,
-                                   @NotNull String table, @NotNull EncodeShape shape) throws SQLException {
-        java.util.Map<String, String> existing = new java.util.HashMap<>();
-        try (java.sql.ResultSet cols = c.getMetaData().getColumns(null, null, table, null)) {
-            while (cols.next()) {
-                existing.put(
-                    cols.getString("COLUMN_NAME").toLowerCase(java.util.Locale.ROOT),
-                    cols.getString("TYPE_NAME"));
-            }
-        }
-        if (existing.isEmpty()) return; // table was just created — all columns present
-        for (EncodeShape.FieldDef f : shape.fields()) {
-            if (!existing.containsKey(f.name().toLowerCase(java.util.Locale.ROOT))) {
-                String alter = "ALTER TABLE " + dialect.quoteIdentifier(table)
-                    + " ADD COLUMN " + dialect.quoteIdentifier(f.name())
-                    + " " + dialect.columnTypeSql(f);
-                // Remove NOT NULL for added columns — existing rows
-                // don't have a value. The column needs to be nullable
-                // so ALTER succeeds without a default.
-                alter = alter.replace(" NOT NULL", "");
-                String alterFinal = alter;
-                logger.info(() -> "[v2-ensureStore] adding missing column: " + alterFinal);
-                try { s.executeUpdate(alter); }
-                catch (SQLException ignored) {
-                    // Column may already exist (race between multiple
-                    // instances, or case-sensitivity differences).
-                }
-            }
-        }
-        for (EncodeShape.FieldDef f : shape.fields()) {
-            String actualTypeName = existing.get(f.name().toLowerCase(java.util.Locale.ROOT));
-            if (actualTypeName == null) continue;
-            for (String alter : dialect.convertColumnToBinarySql(table, f, actualTypeName)) {
-                logger.info(() -> "[v2-ensureStore] converting column to binary: " + alter);
-                try {
-                    s.executeUpdate(alter);
-                } catch (SQLException e) {
-                    String refreshedType = columnType(c, table, f.name());
-                    if (refreshedType == null || !dialect.isBinaryColumnType(refreshedType)) {
-                        throw e;
-                    }
-                }
-            }
-        }
-    }
-
-    private @Nullable String columnType(@NotNull Connection c, @NotNull String table,
-                                        @NotNull String column) throws SQLException {
-        try (java.sql.ResultSet cols = c.getMetaData().getColumns(null, null, table, null)) {
-            while (cols.next()) {
-                if (column.equalsIgnoreCase(cols.getString("COLUMN_NAME"))) {
-                    return cols.getString("TYPE_NAME");
-                }
-            }
-        }
-        return null;
-    }
-
     @Override
     public void dropStore(@NotNull StoreId id, @NotNull Entity<?, ?, ?> kind) throws BackendException {
-        String table = id.name();
+        String table = id.physicalName();
         try (Connection c = ds.getConnection(); Statement s = c.createStatement()) {
             // DROP TABLE IF EXISTS works on every supported vendor;
             // the dialect provides vendor-correct identifier quoting.
+            WriteGuard.verify();
             s.executeUpdate("DROP TABLE IF EXISTS " + dialect.quoteIdentifier(table));
         } catch (SQLException e) {
             throw new BackendException("failed to drop " + dialect.name() + " entity table " + table, e);
@@ -257,7 +216,7 @@ public final class SqlEntityAdapter implements KindAdapter<Entity<?, ?, ?>> {
      * accumulates records until the Disruptor batch ends (or a fixed
      * cap is reached), then writes them through one JDBC batch.
      */
-    private final class SqlEntityHandler<E> implements StorageEventHandler<E> {
+    private final class SqlEntityHandler<E> extends BufferedWriteHandler<E, Object> {
 
         private final @NotNull StoreId id;
         private final @NotNull String upsertSql;
@@ -265,13 +224,13 @@ public final class SqlEntityAdapter implements KindAdapter<Entity<?, ?, ?>> {
         private final @NotNull BsonCodec codec;
         private final @NotNull EncodeShape shape;
         private final @NotNull Function<E, Object> eventToRecord;
-        private final @NotNull List<Object> pendingRecords = new ArrayList<>(SQL_BATCH_SIZE);
 
         @SuppressWarnings({"unchecked", "rawtypes"})
         SqlEntityHandler(@NotNull StoreId id, @NotNull Entity<?, E, ?> kind) {
+            super(batchFlushCap);
             this.id = id;
             this.shape = kind.codec().shape();
-            this.upsertSql = dialect.upsertSql(id.name(), shape);
+            this.upsertSql = dialect.upsertSql(id.physicalName(), shape);
             // Per-shape codec lookup: BsonCodec exposes readField for
             // typed access. We use it here just for the boxed Object
             // read; primitive accessors are an optimization for later.
@@ -281,41 +240,24 @@ public final class SqlEntityAdapter implements KindAdapter<Entity<?, ?, ?>> {
 
         @Override
         @SuppressWarnings({"unchecked", "rawtypes"})
-        public void onEvent(E event, long sequence, boolean endOfBatch) throws BackendException {
-            Object record;
-            try {
-                record = eventToRecord.apply(event);
-            } catch (RuntimeException e) {
-                throw new BackendException("sql entity upsert failed for " + id, e);
-            }
-            try {
-                pendingRecords.add(record);
-                if (endOfBatch || pendingRecords.size() >= SQL_BATCH_SIZE) flushBatch();
-            } catch (SQLException | RuntimeException e) {
-                throw new BackendException("sql entity upsert failed for " + id, e);
-            }
+        protected Object encode(E event) {
+            return eventToRecord.apply(event);
         }
 
-        private void flushBatch() throws SQLException {
-            if (pendingRecords.isEmpty()) return;
+        @Override
+        protected void writeBatch(List<Object> pendingRecords) throws SQLException {
             try (Connection c = ds.getConnection()) {
-                boolean priorAutoCommit = c.getAutoCommit();
-                c.setAutoCommit(false);
-                try (PreparedStatement ps = c.prepareStatement(upsertSql)) {
+                try (SqlTransaction tx = new SqlTransaction(c);
+                     PreparedStatement ps = c.prepareStatement(upsertSql)) {
                     for (Object record : pendingRecords) {
                         bindAllFields(ps, record);
                         ps.addBatch();
                     }
+                    WriteGuard.verify();
                     ps.executeBatch();
-                    c.commit();
-                } catch (SQLException | RuntimeException e) {
-                    try { c.rollback(); } catch (SQLException ignored) {}
-                    throw e;
-                } finally {
-                    c.setAutoCommit(priorAutoCommit);
+                    verifyLease();
+                    tx.commit();
                 }
-            } finally {
-                pendingRecords.clear();
             }
         }
 
@@ -331,7 +273,7 @@ public final class SqlEntityAdapter implements KindAdapter<Entity<?, ?, ?>> {
      * at handler construction: {@code INSERT OR IGNORE}, then
      * {@code UPDATE} with the same per-field merge expressions.
      */
-    private final class LegacySqliteEntityHandler<E> implements StorageEventHandler<E> {
+    private final class LegacySqliteEntityHandler<E> extends BufferedWriteHandler<E, Object> {
 
         private final @NotNull StoreId id;
         private final @NotNull String insertSql;
@@ -342,15 +284,15 @@ public final class SqlEntityAdapter implements KindAdapter<Entity<?, ?, ?>> {
         private final @NotNull EncodeShape shape;
         private final int idIndex;
         private final @NotNull Function<E, Object> eventToRecord;
-        private final @NotNull List<Object> pendingRecords = new ArrayList<>(SQL_BATCH_SIZE);
 
         @SuppressWarnings({"unchecked", "rawtypes"})
         LegacySqliteEntityHandler(@NotNull StoreId id, @NotNull Entity<?, E, ?> kind) {
+            super(batchFlushCap);
             this.id = id;
             this.shape = kind.codec().shape();
-            this.insertSql = legacyInsertSql(id.name(), shape);
+            this.insertSql = legacyInsertSql(id.physicalName(), shape);
             this.updateIndexes = legacyUpdateIndexes(shape);
-            this.updateSql = updateIndexes.isEmpty() ? null : legacyUpdateSql(id.name(), shape, updateIndexes);
+            this.updateSql = updateIndexes.isEmpty() ? null : legacyUpdateSql(id.physicalName(), shape, updateIndexes);
             this.idIndex = idFieldIndex(shape);
             this.codec = BsonCodecs.regular(kind.recordType());
             this.eventToRecord = (Function) kind.eventToRecord();
@@ -358,32 +300,20 @@ public final class SqlEntityAdapter implements KindAdapter<Entity<?, ?, ?>> {
 
         @Override
         @SuppressWarnings({"unchecked", "rawtypes"})
-        public void onEvent(E event, long sequence, boolean endOfBatch) throws BackendException {
-            Object record;
-            try {
-                record = eventToRecord.apply(event);
-            } catch (RuntimeException e) {
-                throw new BackendException("sql entity upsert failed for " + id, e);
-            }
-            try {
-                pendingRecords.add(record);
-                if (endOfBatch || pendingRecords.size() >= SQL_BATCH_SIZE) flushBatch();
-            } catch (SQLException | RuntimeException e) {
-                throw new BackendException("sql entity upsert failed for " + id, e);
-            }
+        protected Object encode(E event) {
+            return eventToRecord.apply(event);
         }
 
-        private void flushBatch() throws SQLException {
-            if (pendingRecords.isEmpty()) return;
+        @Override
+        protected void writeBatch(List<Object> pendingRecords) throws SQLException {
             try (Connection c = ds.getConnection()) {
-                boolean priorAutoCommit = c.getAutoCommit();
-                c.setAutoCommit(false);
-                try {
+                try (SqlTransaction tx = new SqlTransaction(c)) {
                     try (PreparedStatement insert = c.prepareStatement(insertSql)) {
                         for (Object record : pendingRecords) {
                             bindAllFields(insert, record);
                             insert.addBatch();
                         }
+                        WriteGuard.verify();
                         insert.executeBatch();
                     }
                     if (updateSql != null) {
@@ -392,18 +322,13 @@ public final class SqlEntityAdapter implements KindAdapter<Entity<?, ?, ?>> {
                                 bindUpdate(update, record);
                                 update.addBatch();
                             }
+                            WriteGuard.verify();
                             update.executeBatch();
                         }
                     }
-                    c.commit();
-                } catch (SQLException | RuntimeException e) {
-                    try { c.rollback(); } catch (SQLException ignored) {}
-                    throw e;
-                } finally {
-                    c.setAutoCommit(priorAutoCommit);
+                    verifyLease();
+                    tx.commit();
                 }
-            } finally {
-                pendingRecords.clear();
             }
         }
 
@@ -495,6 +420,8 @@ public final class SqlEntityAdapter implements KindAdapter<Entity<?, ?, ?>> {
             if (op instanceof EntityOps.CountByIndexOp c)    return (R) Long.valueOf(countByIndex(id, kind, c));
             if (op instanceof EntityOps.ReassignSessionOp s) return (R) Long.valueOf(reassignSession(id, kind, s));
             if (op instanceof EntityOps.SetIfSentinelOp s)   return (R) Long.valueOf(setIfSentinel(id, kind, s));
+            if (op instanceof DeleteOlderThanOp d)
+                return (R) Long.valueOf(SqlRetention.deleteOlderThan(ds, dialect, id.physicalName(), kind.codec().shape().idField(), d));
             throw new UnsupportedOperationException(
                 "SqlEntityAdapter does not handle " + op.getClass().getSimpleName());
         } catch (java.sql.SQLException | RuntimeException e) {
@@ -528,8 +455,9 @@ public final class SqlEntityAdapter implements KindAdapter<Entity<?, ?, ?>> {
             @NotNull BsonCodec codec,
             @NotNull Object record) throws SQLException {
         try (Connection c = ds.getConnection();
-             PreparedStatement ps = c.prepareStatement(dialect.upsertSql(id.name(), shape))) {
+             PreparedStatement ps = c.prepareStatement(dialect.upsertSql(id.physicalName(), shape))) {
             bindRecordFields(ps, shape, codec, record);
+            WriteGuard.verify();
             ps.executeUpdate();
         }
     }
@@ -540,33 +468,28 @@ public final class SqlEntityAdapter implements KindAdapter<Entity<?, ?, ?>> {
             @NotNull BsonCodec codec,
             @NotNull Object record) throws SQLException {
         List<Integer> updateIndexes = legacyUpdateIndexes(shape);
-        String updateSql = updateIndexes.isEmpty() ? null : legacyUpdateSql(id.name(), shape, updateIndexes);
+        String updateSql = updateIndexes.isEmpty() ? null : legacyUpdateSql(id.physicalName(), shape, updateIndexes);
         int idIndex = idFieldIndex(shape);
         try (Connection c = ds.getConnection()) {
-            boolean priorAutoCommit = c.getAutoCommit();
-            c.setAutoCommit(false);
-            try {
-                try (PreparedStatement insert = c.prepareStatement(legacyInsertSql(id.name(), shape))) {
+            try (SqlTransaction tx = new SqlTransaction(c)) {
+                try (PreparedStatement insert = c.prepareStatement(legacyInsertSql(id.physicalName(), shape))) {
                     bindRecordFields(insert, shape, codec, record);
+                    WriteGuard.verify();
                     insert.executeUpdate();
                 }
                 if (updateSql != null) {
                     try (PreparedStatement update = c.prepareStatement(updateSql)) {
                         bindLegacyUpdate(update, shape, codec, record, updateIndexes, idIndex);
+                        WriteGuard.verify();
                         update.executeUpdate();
                     }
                 }
-                c.commit();
-            } catch (SQLException | RuntimeException e) {
-                try { c.rollback(); } catch (SQLException ignored) {}
-                throw e;
-            } finally {
-                c.setAutoCommit(priorAutoCommit);
+                tx.commit();
             }
         }
     }
 
-    private static void bindRecordFields(
+    private void bindRecordFields(
             @NotNull PreparedStatement ps,
             @NotNull EncodeShape shape,
             @NotNull BsonCodec codec,
@@ -574,11 +497,11 @@ public final class SqlEntityAdapter implements KindAdapter<Entity<?, ?, ?>> {
         int n = shape.fields().size();
         for (int i = 0; i < n; i++) {
             EncodeShape.FieldDef f = shape.fields().get(i);
-            SqlBindings.bind(ps, i + 1, f, codec.readField(record, i));
+            SqlBindings.bind(ps, i + 1, f, codec.readField(record, i), nativeUuid);
         }
     }
 
-    private static void bindLegacyUpdate(
+    private void bindLegacyUpdate(
             @NotNull PreparedStatement ps,
             @NotNull EncodeShape shape,
             @NotNull BsonCodec codec,
@@ -588,10 +511,10 @@ public final class SqlEntityAdapter implements KindAdapter<Entity<?, ?, ?>> {
         int param = 1;
         for (int fieldIndex : updateIndexes) {
             EncodeShape.FieldDef f = shape.fields().get(fieldIndex);
-            SqlBindings.bind(ps, param++, f, codec.readField(record, fieldIndex));
+            SqlBindings.bind(ps, param++, f, codec.readField(record, fieldIndex), nativeUuid);
         }
         EncodeShape.FieldDef idField = shape.fields().get(idIndex);
-        SqlBindings.bind(ps, param, idField, codec.readField(record, idIndex));
+        SqlBindings.bind(ps, param, idField, codec.readField(record, idIndex), nativeUuid);
     }
 
     @SuppressWarnings({"rawtypes", "unchecked"})
@@ -599,10 +522,10 @@ public final class SqlEntityAdapter implements KindAdapter<Entity<?, ?, ?>> {
                                         @NotNull EntityOps.GetByIdOp<ID, R> op) throws java.sql.SQLException {
         EncodeShape shape = kind.codec().shape();
         BsonCodec codec = BsonCodecs.regular(kind.recordType());
-        String sql = "SELECT * FROM " + dialect.quoteIdentifier(id.name())
+        String sql = "SELECT * FROM " + dialect.quoteIdentifier(id.physicalName())
             + " WHERE " + dialect.quoteIdentifier(shape.idField()) + " = ?";
         try (Connection c = ds.getConnection(); PreparedStatement ps = c.prepareStatement(sql)) {
-            SqlBindings.bind(ps, 1, idFieldDef(shape), op.id());
+            SqlBindings.bind(ps, 1, idFieldDef(shape), op.id(), nativeUuid);
             try (ResultSet rs = ps.executeQuery()) {
                 if (!rs.next()) return Optional.empty();
                 R record = (R) decodeRow(codec, shape, rs);
@@ -618,7 +541,7 @@ public final class SqlEntityAdapter implements KindAdapter<Entity<?, ?, ?>> {
         EncodeShape shape = kind.codec().shape();
         BsonCodec codec = BsonCodecs.regular(kind.recordType());
         StringBuilder sql = new StringBuilder()
-            .append("SELECT * FROM ").append(dialect.quoteIdentifier(id.name()))
+            .append("SELECT * FROM ").append(dialect.quoteIdentifier(id.physicalName()))
             .append(" WHERE ").append(dialect.quoteIdentifier(shape.idField())).append(" IN (");
         for (int i = 0; i < op.ids().size(); i++) {
             if (i > 0) sql.append(", ");
@@ -628,7 +551,7 @@ public final class SqlEntityAdapter implements KindAdapter<Entity<?, ?, ?>> {
         try (Connection c = ds.getConnection(); PreparedStatement ps = c.prepareStatement(sql.toString())) {
             EncodeShape.FieldDef idDef = idFieldDef(shape);
             int i = 1;
-            for (ID idVal : op.ids()) SqlBindings.bind(ps, i++, idDef, idVal);
+            for (ID idVal : op.ids()) SqlBindings.bind(ps, i++, idDef, idVal, nativeUuid);
             List<R> out = new ArrayList<>(op.ids().size());
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) out.add((R) decodeRow(codec, shape, rs));
@@ -640,10 +563,11 @@ public final class SqlEntityAdapter implements KindAdapter<Entity<?, ?, ?>> {
     private <ID> void deleteById(@NotNull StoreId id, @NotNull Entity<?, ?, ?> kind,
                                  @NotNull EntityOps.DeleteByIdOp<ID> op) throws java.sql.SQLException {
         EncodeShape shape = kind.codec().shape();
-        String sql = "DELETE FROM " + dialect.quoteIdentifier(id.name())
+        String sql = "DELETE FROM " + dialect.quoteIdentifier(id.physicalName())
             + " WHERE " + dialect.quoteIdentifier(shape.idField()) + " = ?";
         try (Connection c = ds.getConnection(); PreparedStatement ps = c.prepareStatement(sql)) {
-            SqlBindings.bind(ps, 1, idFieldDef(shape), op.id());
+            SqlBindings.bind(ps, 1, idFieldDef(shape), op.id(), nativeUuid);
+            WriteGuard.verify();
             ps.executeUpdate();
         }
     }
@@ -656,10 +580,11 @@ public final class SqlEntityAdapter implements KindAdapter<Entity<?, ?, ?>> {
         // SQL planner picks the index by its leading column on a
         // straight equality predicate.
         String leading = stripDir(spec.fields().get(0));
-        String sql = "DELETE FROM " + dialect.quoteIdentifier(id.name())
+        String sql = "DELETE FROM " + dialect.quoteIdentifier(id.physicalName())
             + " WHERE " + dialect.quoteIdentifier(leading) + " = ?";
         try (Connection c = ds.getConnection(); PreparedStatement ps = c.prepareStatement(sql)) {
-            SqlBindings.bind(ps, 1, fieldDef(shape, leading), op.key());
+            SqlBindings.bind(ps, 1, fieldDef(shape, leading), op.key(), nativeUuid);
+            WriteGuard.verify();
             ps.executeUpdate();
         }
     }
@@ -694,7 +619,7 @@ public final class SqlEntityAdapter implements KindAdapter<Entity<?, ?, ?>> {
         String leadingCol = stripDir(spec.fields().get(0));
         EncodeShape.FieldDef leadingDef = fieldDef(shape, leadingCol);
         String leadingExpr = spec.caseInsensitivePrefix()
-            ? "LOWER(" + dialect.quoteIdentifier(leadingCol) + ")"
+            ? caseInsensitiveExpr(id.physicalName(), leadingCol)
             : dialect.quoteIdentifier(leadingCol);
         Object leadingValue = spec.caseInsensitivePrefix() && op.key() instanceof String s
             ? s.toLowerCase(java.util.Locale.ROOT)
@@ -703,7 +628,7 @@ public final class SqlEntityAdapter implements KindAdapter<Entity<?, ?, ?>> {
         StringBuilder where = new StringBuilder();
         where.append(leadingExpr).append(" = ?");
         params.add(new BoundValue(leadingDef, leadingValue));
-        appendCursorWhere(where, params, shape, spec, /*equalityColumnIndex=*/0, op.cursor());
+        appendCursorWhere(id.physicalName(), where, params, shape, spec, /*equalityColumnIndex=*/0, op.cursor());
         return pageRead(id, kind, shape, codec, spec, /*equalityColumnIndex=*/0, where, params, op.pageSize());
     }
 
@@ -720,7 +645,7 @@ public final class SqlEntityAdapter implements KindAdapter<Entity<?, ?, ?>> {
         // and lowercase the prefix value. Without caseInsensitivePrefix
         // we hit the plain column.
         String filterExpr = spec.caseInsensitivePrefix()
-            ? "LOWER(" + dialect.quoteIdentifier(leadingCol) + ")"
+            ? caseInsensitiveExpr(id.physicalName(), leadingCol)
             : dialect.quoteIdentifier(leadingCol);
         String prefix = spec.caseInsensitivePrefix()
             ? op.prefix().toLowerCase(java.util.Locale.ROOT)
@@ -736,7 +661,7 @@ public final class SqlEntityAdapter implements KindAdapter<Entity<?, ?, ?>> {
         params.add(new BoundValue(stringFieldDef(), escaped + "%"));
         // Cursor: range scan on leading column, no equality pin, so
         // ordered column is field 0 itself (equalityColumnIndex = -1).
-        appendCursorWhere(where, params, shape, spec, /*equalityColumnIndex=*/-1, op.cursor());
+        appendCursorWhere(id.physicalName(), where, params, shape, spec, /*equalityColumnIndex=*/-1, op.cursor());
         return pageRead(id, kind, shape, codec, spec, /*equalityColumnIndex=*/-1, where, params, op.pageSize());
     }
 
@@ -745,10 +670,10 @@ public final class SqlEntityAdapter implements KindAdapter<Entity<?, ?, ?>> {
         EncodeShape shape = kind.codec().shape();
         IndexSpec spec = requireIndex(kind, op.indexName());
         String leadingCol = stripDir(spec.fields().get(0));
-        String sql = "SELECT COUNT(*) FROM " + dialect.quoteIdentifier(id.name())
+        String sql = "SELECT COUNT(*) FROM " + dialect.quoteIdentifier(id.physicalName())
             + " WHERE " + dialect.quoteIdentifier(leadingCol) + " = ?";
         try (Connection c = ds.getConnection(); PreparedStatement ps = c.prepareStatement(sql)) {
-            SqlBindings.bind(ps, 1, fieldDef(shape, leadingCol), op.key());
+            SqlBindings.bind(ps, 1, fieldDef(shape, leadingCol), op.key(), nativeUuid);
             try (ResultSet rs = ps.executeQuery()) {
                 return rs.next() ? rs.getLong(1) : 0L;
             }
@@ -761,18 +686,19 @@ public final class SqlEntityAdapter implements KindAdapter<Entity<?, ?, ?>> {
         }
         EncodeShape shape = kind.codec().shape();
         String owner = dialect.quoteIdentifier("startup_id");
-        String sql = "UPDATE " + dialect.quoteIdentifier(id.name()) + " SET " + owner + " = ?, "
+        String sql = "UPDATE " + dialect.quoteIdentifier(id.physicalName()) + " SET " + owner + " = ?, "
                 + dialect.quoteIdentifier("closed_at") + " = 0 WHERE " + dialect.quoteIdentifier(shape.idField())
                 + " = ? AND " + owner + " <> ? AND " + owner + " IN ("
                 + String.join(",", java.util.Collections.nCopies(op.previousStartups().size(), "?")) + ")";
         try (Connection c = ds.getConnection(); PreparedStatement ps = c.prepareStatement(sql)) {
-            SqlBindings.bind(ps, 1, fieldDef(shape, "startup_id"), op.startupId());
-            SqlBindings.bind(ps, 2, idFieldDef(shape), op.sessionId());
-            SqlBindings.bind(ps, 3, fieldDef(shape, "startup_id"), op.startupId());
+            SqlBindings.bind(ps, 1, fieldDef(shape, "startup_id"), op.startupId(), nativeUuid);
+            SqlBindings.bind(ps, 2, idFieldDef(shape), op.sessionId(), nativeUuid);
+            SqlBindings.bind(ps, 3, fieldDef(shape, "startup_id"), op.startupId(), nativeUuid);
             int parameter = 4;
             for (java.util.UUID previous : op.previousStartups()) {
-                SqlBindings.bind(ps, parameter++, fieldDef(shape, "startup_id"), previous);
+                SqlBindings.bind(ps, parameter++, fieldDef(shape, "startup_id"), previous, nativeUuid);
             }
+            WriteGuard.verify();
             return ps.executeUpdate();
         }
     }
@@ -785,19 +711,20 @@ public final class SqlEntityAdapter implements KindAdapter<Entity<?, ?, ?>> {
         // A null value copies the row's own fromField column instead of binding a parameter.
         String assignment = op.value() == null ? dialect.quoteIdentifier(fieldDef(shape, op.fromField()).name()) : "?";
         String target = dialect.quoteIdentifier(targetDef.name());
-        // Rows whose new value would still be the sentinel are excluded so the count means rows changed on every dialect.
-        if (op.sentinel().equals(op.value())) return 0L;
-        String sql = "UPDATE " + dialect.quoteIdentifier(id.name()) + " SET " + target + " = " + assignment
-            + " WHERE " + dialect.quoteIdentifier(selector) + " = ? AND " + target + " = ?"
-            + (op.value() == null ? " AND " + assignment + " <> ?" : "");
+        String sql = "UPDATE " + dialect.quoteIdentifier(id.physicalName()) + " SET " + target + " = " + assignment
+            + " WHERE " + dialect.quoteIdentifier(selector) + " = ? AND " + target + " = ?";
         try (Connection c = ds.getConnection(); PreparedStatement ps = c.prepareStatement(sql)) {
             int parameter = 1;
-            if (op.value() != null) SqlBindings.bind(ps, parameter++, targetDef, op.value());
-            SqlBindings.bind(ps, parameter++, fieldDef(shape, selector), op.key());
-            SqlBindings.bind(ps, parameter++, targetDef, op.sentinel());
-            if (op.value() == null) SqlBindings.bind(ps, parameter, targetDef, op.sentinel());
+            if (op.value() != null) SqlBindings.bind(ps, parameter++, targetDef, op.value(), nativeUuid);
+            SqlBindings.bind(ps, parameter, fieldDef(shape, selector), op.key(), nativeUuid);
+            SqlBindings.bind(ps, parameter + 1, targetDef, op.sentinel(), nativeUuid);
+            WriteGuard.verify();
             return ps.executeUpdate();
         }
+    }
+
+    private @NotNull String caseInsensitiveExpr(@NotNull String table, @NotNull String column) {
+        return dialect.caseInsensitiveExpr(dialect.quoteIdentifier(column), caseIgnoringColumns.contains(table + "." + column));
     }
 
     @SuppressWarnings({"rawtypes", "unchecked"})
@@ -807,13 +734,13 @@ public final class SqlEntityAdapter implements KindAdapter<Entity<?, ?, ?>> {
                                  @NotNull StringBuilder where, @NotNull List<BoundValue> params,
                                  int pageSize) throws java.sql.SQLException {
         int ps = Math.max(1, pageSize);
-        String orderBy = buildOrderBy(spec, shape);
-        String sql = "SELECT * FROM " + dialect.quoteIdentifier(id.name())
+        String orderBy = buildOrderBy(id.physicalName(), spec, shape);
+        String sql = "SELECT * FROM " + dialect.quoteIdentifier(id.physicalName())
             + " WHERE " + where + " " + orderBy + " LIMIT " + (ps + 1);
         try (Connection c = ds.getConnection(); PreparedStatement st = c.prepareStatement(sql)) {
             for (int i = 0; i < params.size(); i++) {
                 BoundValue p = params.get(i);
-                SqlBindings.bind(st, i + 1, p.def, p.value);
+                SqlBindings.bind(st, i + 1, p.def, p.value, nativeUuid);
             }
             List<R> items = new ArrayList<>(ps);
             Object lastRecord = null;
@@ -842,7 +769,7 @@ public final class SqlEntityAdapter implements KindAdapter<Entity<?, ?, ?>> {
      * the spec's direction prefixes and always tie-breaks by the id
      * column ASC so pagination is deterministic.
      */
-    private @NotNull String buildOrderBy(@NotNull IndexSpec spec, @NotNull EncodeShape shape) {
+    private @NotNull String buildOrderBy(@NotNull String table, @NotNull IndexSpec spec, @NotNull EncodeShape shape) {
         StringBuilder sb = new StringBuilder("ORDER BY ");
         for (int i = 0; i < spec.fields().size(); i++) {
             String f = spec.fields().get(i);
@@ -853,7 +780,7 @@ public final class SqlEntityAdapter implements KindAdapter<Entity<?, ?, ?>> {
             // LOWER() so the planner uses the functional index for
             // ordering too (matches the WHERE clause).
             if (i == 0 && spec.caseInsensitivePrefix()) {
-                sb.append("LOWER(").append(dialect.quoteIdentifier(name)).append(')');
+                sb.append(caseInsensitiveExpr(table, name));
             } else {
                 sb.append(dialect.quoteIdentifier(name));
             }
@@ -926,7 +853,8 @@ public final class SqlEntityAdapter implements KindAdapter<Entity<?, ?, ?>> {
      * the seek-key value(s) into {@code params}. Mirrors the
      * MongoEntityAdapter ordered-past-OR-tied-then-id-past pattern.
      */
-    private void appendCursorWhere(@NotNull StringBuilder where,
+    private void appendCursorWhere(@NotNull String table,
+                                   @NotNull StringBuilder where,
                                    @NotNull List<BoundValue> params,
                                    @NotNull EncodeShape shape,
                                    @NotNull IndexSpec spec,
@@ -947,7 +875,7 @@ public final class SqlEntityAdapter implements KindAdapter<Entity<?, ?, ?>> {
         String orderedCol = stripDir(spec.fields().get(orderedIdx));
         EncodeShape.FieldDef orderedDef = fieldDef(shape, orderedCol);
         String orderedExpr = (spec.caseInsensitivePrefix() && orderedIdx == 0)
-            ? "LOWER(" + dialect.quoteIdentifier(orderedCol) + ")"
+            ? caseInsensitiveExpr(table, orderedCol)
             : dialect.quoteIdentifier(orderedCol);
         boolean desc = spec.fields().get(orderedIdx).startsWith("-");
         Object orderedVal;
@@ -1002,7 +930,7 @@ public final class SqlEntityAdapter implements KindAdapter<Entity<?, ?, ?>> {
         // build, not a record column). Reuses the codec's FieldDef shape
         // since SqlBindings.bind only consults javaType + nullable.
         return new EncodeShape.FieldDef("__prefix__", String.class,
-            ac.grim.grimac.api.storage.codec.FieldKind.VALUE, false, null, 0, 0);
+            FieldKind.VALUE, false, 0, MergeMode.OVERWRITE, 0L);
     }
 
     private static @NotNull IndexSpec requireIndex(@NotNull Entity<?, ?, ?> kind, @NotNull String name) {

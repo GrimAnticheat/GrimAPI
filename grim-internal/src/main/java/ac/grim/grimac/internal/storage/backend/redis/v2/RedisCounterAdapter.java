@@ -11,6 +11,7 @@ import ac.grim.grimac.api.storage.kind.Operation;
 import ac.grim.grimac.api.storage.kind.ops.CounterOps;
 import ac.grim.grimac.api.storage.registry.Migration;
 import ac.grim.grimac.api.storage.registry.StoreId;
+import ac.grim.grimac.internal.storage.core.WriteGuard;
 import org.jetbrains.annotations.ApiStatus;
 import org.jetbrains.annotations.NotNull;
 import redis.clients.jedis.JedisPool;
@@ -54,19 +55,24 @@ public final class RedisCounterAdapter implements KindAdapter<Counter<?>> {
         // Redis is schemaless — no DDL needed.
     }
 
-    @Override public void dropStore(@NotNull StoreId id, @NotNull Counter<?> kind) throws BackendException {
-        // Would need SCAN + DEL for the prefix. Deferred — dropStore is
-        // only called on extension uninstall with data removal.
+    @Override
+    public void dropStore(@NotNull StoreId id, @NotNull Counter<?> kind) throws BackendException {
+        try {
+            RedisKeys.deleteByPrefix(pool, keyPrefix + id.physicalName() + ":");
+        } catch (RuntimeException e) {
+            throw new BackendException("redis counter dropStore failed for " + id.physicalName(), e);
+        }
     }
 
     @Override
     public <E> @NotNull StorageEventHandler<E> writeHandler(
             @NotNull StoreId id, @NotNull Counter<?> kind, @NotNull Category<E> category) {
-        String prefix = keyPrefix + id.name() + ":";
+        String prefix = keyPrefix + id.physicalName() + ":";
         return (event, sequence, endOfBatch) -> {
             CounterEvent<?> ce = (CounterEvent<?>) event;
             if (ce.key == null || ce.delta == 0L) return;
             try (var j = pool.getResource()) {
+                WriteGuard.verify();
                 j.incrBy(prefix + RedisKeys.encode(ce.key), ce.delta);
             }
         };
@@ -76,7 +82,7 @@ public final class RedisCounterAdapter implements KindAdapter<Counter<?>> {
     @Override
     public <R> R execute(@NotNull StoreId id, @NotNull Counter<?> kind,
                          @NotNull Operation<R> op) throws BackendException {
-        String prefix = keyPrefix + id.name() + ":";
+        String prefix = keyPrefix + id.physicalName() + ":";
         try {
             if (op instanceof CounterOps.GetOp g)
                 return (R) Long.valueOf(get(prefix, g));
@@ -130,6 +136,7 @@ public final class RedisCounterAdapter implements KindAdapter<Counter<?>> {
 
     private long incrementBy(@NotNull String prefix, @NotNull CounterOps.IncrementByOp<?> op) {
         try (var j = pool.getResource()) {
+            WriteGuard.verify();
             return j.incrBy(prefix + RedisKeys.encode(op.key()), op.delta());
         }
     }
@@ -141,6 +148,7 @@ public final class RedisCounterAdapter implements KindAdapter<Counter<?>> {
             + "if ARGV[1]+0 > c then redis.call('SET', KEYS[1], ARGV[1]) return ARGV[1]+0 "
             + "else return c end";
         try (var j = pool.getResource()) {
+            WriteGuard.verify();
             Object result = j.eval(lua, 1, key, String.valueOf(op.value()));
             return result instanceof Number n ? n.longValue() : op.value();
         }

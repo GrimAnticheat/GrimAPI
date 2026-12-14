@@ -16,9 +16,13 @@ import ac.grim.grimac.api.storage.registry.Migration;
 import ac.grim.grimac.api.storage.registry.StoreId;
 import ac.grim.grimac.internal.storage.codec.bson.BsonCodec;
 import ac.grim.grimac.internal.storage.codec.bson.BsonCodecs;
+import ac.grim.grimac.internal.storage.retention.DeleteOlderThanOp;
 import org.jetbrains.annotations.ApiStatus;
 import org.jetbrains.annotations.NotNull;
+import redis.clients.jedis.Jedis;
 import redis.clients.jedis.JedisPool;
+import redis.clients.jedis.Pipeline;
+import redis.clients.jedis.Response;
 
 import java.util.*;
 import java.util.logging.Logger;
@@ -54,39 +58,55 @@ public final class RedisEntityAdapter implements KindAdapter<Entity<?, ?, ?>> {
     @Override
     public void ensureStore(@NotNull StoreId id, @NotNull Entity<?, ?, ?> kind) throws BackendException {
         if (kind.secondaryIndexes().isEmpty()) return;
-        String storePrefix = keyPrefix + id.name() + ":";
+        String storePrefix = keyPrefix + id.physicalName() + ":";
         try (var j = pool.getResource()) {
-            deleteIndexKeys(j, storePrefix);
-
-            BsonCodec codec = BsonCodecs.regular(kind.recordType());
-            EncodeShape shape = kind.codec().shape();
+            // Repair missing entries in place. Other servers can be reading and updating
+            // this same index while a new instance is starting.
             String cursor = redis.clients.jedis.params.ScanParams.SCAN_POINTER_START;
             redis.clients.jedis.params.ScanParams params = new redis.clients.jedis.params.ScanParams()
-                .match(storePrefix + "*")
+                .match(RedisKeys.escapeGlob(storePrefix) + "*")
                 .count(1000);
             do {
                 redis.clients.jedis.resps.ScanResult<String> result = j.scan(cursor, params);
-                for (String key : result.getResult()) {
-                    if (key.startsWith(storePrefix + "__idx:")) continue;
-                    Map<byte[], byte[]> hash = j.hgetAll(bytes(key));
-                    if (hash == null || hash.isEmpty()) continue;
-                    Object record = decodeHash(kind, hash);
-                    Object idVal = codec.readField(record, idFieldIndex(shape));
-                    addIndexEntries(j, storePrefix, kind, shape, codec, record, idVal);
+                for (String candidate : result.getResult()) {
+                    if (RedisLegacyRows.entityIndex(id, candidate.substring(storePrefix.length()))) continue;
+                    String key = RedisLegacyRows.convert(j, id, storePrefix, candidate);
+                    if (key == null) continue;
+                    // A concurrent upsert or delete maintains its own index entries. WATCH
+                    // prevents the backfill from publishing an obsolete version of that row.
+                    j.watch(key);
+                    try {
+                        Map<byte[], byte[]> hash = j.hgetAll(bytes(key));
+                        if (hash.isEmpty()) continue;
+                        List<IndexEntry> entries = indexEntries(storePrefix, kind, hash);
+                        try (var tx = j.multi()) {
+                            for (IndexEntry entry : entries) tx.zadd(entry.key(), entry.score(), entry.member());
+                            RedisKeys.commit(tx);
+                        }
+                    } finally {
+                        j.unwatch();
+                    }
                 }
                 cursor = result.getCursor();
             } while (!redis.clients.jedis.params.ScanParams.SCAN_POINTER_START.equals(cursor));
         } catch (RuntimeException e) {
-            throw new BackendException("redis entity ensureStore failed for " + id.name(), e);
+            throw new BackendException("redis entity ensureStore failed for " + id.physicalName(), e);
         }
     }
-    @Override public void dropStore(@NotNull StoreId id, @NotNull Entity<?, ?, ?> kind) {}
+    @Override
+    public void dropStore(@NotNull StoreId id, @NotNull Entity<?, ?, ?> kind) throws BackendException {
+        try {
+            RedisKeys.deleteByPrefix(pool, keyPrefix + id.physicalName() + ":");
+        } catch (RuntimeException e) {
+            throw new BackendException("redis entity dropStore failed for " + id.physicalName(), e);
+        }
+    }
 
     @SuppressWarnings({"unchecked", "rawtypes"})
     @Override
     public <E> @NotNull StorageEventHandler<E> writeHandler(
             @NotNull StoreId id, @NotNull Entity<?, ?, ?> kind, @NotNull Category<E> category) {
-        String storePrefix = keyPrefix + id.name() + ":";
+        String storePrefix = keyPrefix + id.physicalName() + ":";
         return (event, sequence, endOfBatch) -> {
             Object record = ((Entity) kind).eventToRecord().apply(event);
             upsertRecord(storePrefix, kind, record);
@@ -97,7 +117,7 @@ public final class RedisEntityAdapter implements KindAdapter<Entity<?, ?, ?>> {
     @Override
     public <R> R execute(@NotNull StoreId id, @NotNull Entity<?, ?, ?> kind,
                          @NotNull Operation<R> op) throws BackendException {
-        String storePrefix = keyPrefix + id.name() + ":";
+        String storePrefix = keyPrefix + id.physicalName() + ":";
         try {
             if (op instanceof EntityOps.UpsertOp u)
                 { upsertRecord(storePrefix, kind, u.record()); return null; }
@@ -117,6 +137,8 @@ public final class RedisEntityAdapter implements KindAdapter<Entity<?, ?, ?>> {
                 return (R) Long.valueOf(countByIndex(storePrefix, kind, c));
             if (op instanceof EntityOps.ReassignSessionOp r)
                 return (R) Long.valueOf(reassignSession(storePrefix, kind, r));
+            if (op instanceof DeleteOlderThanOp d)
+                return (R) Long.valueOf(deleteOlderThan(id, storePrefix, kind, d));
             if (op instanceof EntityOps.SetIfSentinelOp s)
                 return (R) Long.valueOf(setIfSentinel(storePrefix, kind, s));
             throw new UnsupportedOperationException("RedisEntityAdapter: " + op.getClass().getName());
@@ -138,7 +160,6 @@ public final class RedisEntityAdapter implements KindAdapter<Entity<?, ?, ?>> {
         BsonCodec codec = BsonCodecs.regular(kind.recordType());
         EncodeShape shape = kind.codec().shape();
         Object idVal = codec.readField(record, idFieldIndex(shape));
-        String redisKey = storePrefix + RedisKeys.encode(idVal);
         mutateAtomically(storePrefix, kind, RedisKeys.encode(idVal), existing -> {
             Map<byte[], byte[]> merged = new LinkedHashMap<>(existing);
             for (int i = 0; i < shape.fields().size(); i++) {
@@ -185,12 +206,9 @@ public final class RedisEntityAdapter implements KindAdapter<Entity<?, ?, ?>> {
 
     @SuppressWarnings({"unchecked", "rawtypes"})
     private <ID, R> List<R> getMany(String prefix, Entity<?, ?, ?> kind, EntityOps.GetManyOp<ID, R> op) {
-        List<R> out = new ArrayList<>(op.ids().size());
-        for (ID id : op.ids()) {
-            Optional<R> one = getById(prefix, kind, new EntityOps.GetByIdOp(op.category(), id));
-            one.ifPresent(out::add);
+        try (Jedis j = pool.getResource()) {
+            return readMany(j, prefix, kind, op.ids());
         }
-        return out;
     }
 
     @SuppressWarnings({"unchecked", "rawtypes"})
@@ -201,7 +219,7 @@ public final class RedisEntityAdapter implements KindAdapter<Entity<?, ?, ?>> {
         String indexKey = exactIndexKey(prefix, spec, normalizedIndexValue(spec, op.key()));
         try (var j = pool.getResource()) {
             List<String> ids = j.zrange(indexKey, offset, offset + pageSize);
-            return pageFromIds(prefix, kind, ids, pageSize, offset);
+            return pageFromIds(j, prefix, kind, ids, pageSize, offset);
         }
     }
 
@@ -221,7 +239,7 @@ public final class RedisEntityAdapter implements KindAdapter<Entity<?, ?, ?>> {
             List<String> members = j.zrangeByLex(lexIndexKey(prefix, spec), min, max, offset, pageSize + 1);
             List<String> ids = new ArrayList<>(members.size());
             for (String member : members) ids.add(idFromLexMember(member));
-            return pageFromIds(prefix, kind, ids, pageSize, offset);
+            return pageFromIds(j, prefix, kind, ids, pageSize, offset);
         }
     }
 
@@ -306,26 +324,40 @@ public final class RedisEntityAdapter implements KindAdapter<Entity<?, ?, ?>> {
 
     private long mutateAtomically(String prefix, Entity<?, ?, ?> kind, String id,
             java.util.function.Function<Map<byte[], byte[]>, Map<byte[], byte[]>> update) {
-        byte[] key = bytes(prefix + id);
         try (var j = pool.getResource()) {
-            for (int attempt = 0; attempt < 32; attempt++) {
-                j.watch(key);
-                try {
-                    Map<byte[], byte[]> existing = j.hgetAll(key);
-                    Map<byte[], byte[]> next = update.apply(existing);
-                    if (next == null) return 0L;
-                    List<IndexEntry> before = indexEntries(prefix, kind, existing);
-                    List<IndexEntry> after = indexEntries(prefix, kind, next);
+            return mutateAtomically(j, prefix, kind, id, null, update);
+        }
+    }
+
+    /** A null result skips the row, an empty hash deletes it. Always decide under WATCH. */
+    private long mutateAtomically(Jedis j, String prefix, Entity<?, ?, ?> kind, String id, String deleteIndex,
+            java.util.function.Function<Map<byte[], byte[]>, Map<byte[], byte[]>> update) {
+        byte[] key = bytes(prefix + id);
+        for (int attempt = 0; attempt < RedisKeys.MAX_WATCH_ATTEMPTS; attempt++) {
+            j.watch(key);
+            try {
+                Map<byte[], byte[]> existing = j.hgetAll(key);
+                Map<byte[], byte[]> next = update.apply(existing);
+                if (next == null) return 0L;
+                List<IndexEntry> before = indexEntries(prefix, kind, existing);
+                if (deleteIndex != null && before.stream().noneMatch(entry -> entry.key().equals(deleteIndex))) {
+                    // A concurrent update moved the row. Only discard its stale lookup.
                     try (var tx = j.multi()) {
-                        for (IndexEntry index : before) tx.zrem(index.key(), index.member());
-                        tx.del(key);
-                        tx.hset(key, next);
-                        for (IndexEntry index : after) tx.zadd(index.key(), index.score(), index.member());
-                        if (tx.exec() != null) return 1L;
+                        tx.zrem(deleteIndex, id);
+                        if (RedisKeys.commit(tx)) return 0L;
                     }
-                } finally {
-                    j.unwatch();
+                    continue;
                 }
+                List<IndexEntry> after = indexEntries(prefix, kind, next);
+                try (var tx = j.multi()) {
+                    for (IndexEntry index : before) tx.zrem(index.key(), index.member());
+                    tx.del(key);
+                    if (!next.isEmpty()) tx.hset(key, next);
+                    for (IndexEntry index : after) tx.zadd(index.key(), index.score(), index.member());
+                    if (RedisKeys.commit(tx)) return 1L;
+                }
+            } finally {
+                j.unwatch();
             }
         }
         throw new IllegalStateException("Redis entity write conflicted repeatedly");
@@ -338,96 +370,80 @@ public final class RedisEntityAdapter implements KindAdapter<Entity<?, ?, ?>> {
     }
 
     private void deleteById(String prefix, Entity<?, ?, ?> kind, EntityOps.DeleteByIdOp<?> op) {
+        mutateAtomically(prefix, kind, RedisKeys.encode(op.id()), row -> row.isEmpty() ? null : Map.of());
+    }
+
+    /**
+     * Deletes the entities whose fields are all older than the cutoff, at most the op's limit of them (0 = all),
+     * and returns how many. No index is ordered by age across the store, so this reads every entity of it; an
+     * entity that lacks one of the fields is not older than anything, and stays.
+     */
+    private long deleteOlderThan(StoreId store, String prefix, Entity<?, ?, ?> kind, DeleteOlderThanOp op) {
         EncodeShape shape = kind.codec().shape();
-        String key = prefix + RedisKeys.encode(op.id());
+        List<EncodeShape.FieldDef> fields = new ArrayList<>(op.fields().size());
+        for (String field : op.fields()) fields.add(shape.fields().get(fieldIndex(shape, field)));
+        long deleted = 0;
         try (var j = pool.getResource()) {
-            Map<byte[], byte[]> existing = j.hgetAll(bytes(key));
-            if (existing != null && !existing.isEmpty()) {
-                removeIndexEntries(j, prefix, kind, shape, existing);
-            }
-            j.del(bytes(key));
+            redis.clients.jedis.params.ScanParams params = new redis.clients.jedis.params.ScanParams()
+                .match(RedisKeys.escapeGlob(prefix) + "*")
+                .count(1000);
+            String cursor = redis.clients.jedis.params.ScanParams.SCAN_POINTER_START;
+            do {
+                redis.clients.jedis.resps.ScanResult<String> result = j.scan(cursor, params);
+                for (String key : result.getResult()) {
+                    String id = key.substring(prefix.length());
+                    if (RedisLegacyRows.entityIndex(store, id)) continue;
+                    deleted += mutateAtomically(j, prefix, kind, id, null, row ->
+                            !row.isEmpty() && olderThan(row, fields, op.cutoffEpochMs()) ? Map.of() : null);
+                    if (op.limit() != 0 && deleted >= op.limit()) return deleted;
+                }
+                cursor = result.getCursor();
+            } while (!redis.clients.jedis.params.ScanParams.SCAN_POINTER_START.equals(cursor));
         }
+        return deleted;
+    }
+
+    private static boolean olderThan(Map<byte[], byte[]> hash, List<EncodeShape.FieldDef> fields, long cutoffEpochMs) {
+        for (EncodeShape.FieldDef field : fields) {
+            byte[] raw = hashGet(hash, field.name());
+            if (raw == null || !(parseField(field, raw) instanceof Number at) || at.longValue() >= cutoffEpochMs) return false;
+        }
+        return true;
     }
 
     private void deleteByIndex(String prefix, Entity<?, ?, ?> kind, EntityOps.DeleteByIndexOp op) {
         IndexSpec spec = requireIndex(kind, op.indexName());
         String indexKey = exactIndexKey(prefix, spec, normalizedIndexValue(spec, op.key()));
         try (var j = pool.getResource()) {
-            List<String> ids = j.zrange(indexKey, 0, -1);
-            for (String id : ids) {
-                Map<byte[], byte[]> existing = j.hgetAll(bytes(prefix + id));
-                if (existing != null && !existing.isEmpty()) {
-                    removeIndexEntries(j, prefix, kind, kind.codec().shape(), existing);
-                }
-                j.del(bytes(prefix + id));
+            for (String id : j.zrange(indexKey, 0, -1)) {
+                mutateAtomically(j, prefix, kind, id, indexKey, row -> Map.of());
             }
-            j.del(indexKey);
         }
     }
 
     @SuppressWarnings("unchecked")
-    private <R> Page<R> pageFromIds(String prefix, Entity<?, ?, ?> kind, List<String> ids,
+    private <R> Page<R> pageFromIds(Jedis jedis, String prefix, Entity<?, ?, ?> kind, List<String> ids,
                                     int pageSize, int offset) {
         boolean hasMore = ids.size() > pageSize;
         int limit = hasMore ? pageSize : ids.size();
-        List<R> out = new ArrayList<>(limit);
-        for (int i = 0; i < limit; i++) {
-            String id = ids.get(i);
-            try (var j = pool.getResource()) {
-                Map<byte[], byte[]> hash = j.hgetAll(bytes(prefix + id));
-                if (hash == null || hash.isEmpty()) continue;
-                out.add((R) decodeHash(kind, hash));
-            }
-        }
+        List<R> out = readMany(jedis, prefix, kind, ids.subList(0, limit));
         Cursor next = hasMore ? new Cursor("redis:" + (offset + pageSize)) : null;
         return new Page<>(out, next);
     }
 
-    private void addIndexEntries(redis.clients.jedis.Jedis j, String prefix, Entity<?, ?, ?> kind,
-                                 EncodeShape shape, BsonCodec codec, Object record, Object idVal) {
-        String id = RedisKeys.encode(idVal);
-        for (IndexSpec spec : kind.secondaryIndexes()) {
-            String leadingField = stripDir(spec.fields().get(0));
-            Object leading = codec.readField(record, fieldIndex(shape, leadingField));
-            if (leading == null) continue;
-            String normalizedLeading = normalizedIndexValue(spec, leading);
-            j.zadd(exactIndexKey(prefix, spec, normalizedLeading),
-                orderedScoreFromRecord(shape, codec, record, spec), id);
-            if (spec.caseInsensitivePrefix()) {
-                j.zadd(lexIndexKey(prefix, spec), 0.0, lexMember(normalizedLeading, id));
+    @SuppressWarnings("unchecked")
+    private <R> List<R> readMany(Jedis jedis, String prefix, Entity<?, ?, ?> kind, Collection<?> ids) {
+        List<R> rows = new ArrayList<>(ids.size());
+        try (Pipeline pipe = jedis.pipelined()) {
+            List<Response<Map<byte[], byte[]>>> reads = new ArrayList<>(ids.size());
+            for (Object id : ids) reads.add(pipe.hgetAll(bytes(prefix + RedisKeys.encode(id))));
+            pipe.sync();
+            for (Response<Map<byte[], byte[]>> read : reads) {
+                Map<byte[], byte[]> hash = read.get();
+                if (!hash.isEmpty()) rows.add((R) decodeHash(kind, hash));
             }
         }
-    }
-
-    private static void deleteIndexKeys(redis.clients.jedis.Jedis j, String prefix) {
-        String cursor = redis.clients.jedis.params.ScanParams.SCAN_POINTER_START;
-        redis.clients.jedis.params.ScanParams params = new redis.clients.jedis.params.ScanParams()
-            .match(prefix + "__idx:*")
-            .count(1000);
-        do {
-            redis.clients.jedis.resps.ScanResult<String> result = j.scan(cursor, params);
-            List<String> keys = result.getResult();
-            if (!keys.isEmpty()) j.del(keys.toArray(String[]::new));
-            cursor = result.getCursor();
-        } while (!redis.clients.jedis.params.ScanParams.SCAN_POINTER_START.equals(cursor));
-    }
-
-    private void removeIndexEntries(redis.clients.jedis.Jedis j, String prefix, Entity<?, ?, ?> kind,
-                                    EncodeShape shape, Map<byte[], byte[]> hash) {
-        byte[] rawId = hashGet(hash, shape.idField());
-        if (rawId == null) return;
-        EncodeShape.FieldDef idDef = shape.fields().get(fieldIndex(shape, shape.idField()));
-        String id = RedisKeys.encode(parseField(idDef, rawId));
-        for (IndexSpec spec : kind.secondaryIndexes()) {
-            byte[] leading = hashGet(hash, stripDir(spec.fields().get(0)));
-            if (leading == null) continue;
-            EncodeShape.FieldDef leadingDef = shape.fields().get(fieldIndex(shape, stripDir(spec.fields().get(0))));
-            String normalizedLeading = normalizedIndexValue(spec, parseField(leadingDef, leading));
-            j.zrem(exactIndexKey(prefix, spec, normalizedLeading), id);
-            if (spec.caseInsensitivePrefix()) {
-                j.zrem(lexIndexKey(prefix, spec), lexMember(normalizedLeading, id));
-            }
-        }
+        return rows;
     }
 
     private Object decodeHash(Entity<?, ?, ?> kind, Map<byte[], byte[]> hash) {

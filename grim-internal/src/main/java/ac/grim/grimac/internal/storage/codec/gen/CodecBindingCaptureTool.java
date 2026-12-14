@@ -87,7 +87,7 @@ public final class CodecBindingCaptureTool {
           .append('\t').append(shape.timestampField() == null ? "" : shape.timestampField())
           .append('\t').append(String.join(",", shape.partitionFields()))
           .append('\t').append(String.join(",", shape.indexedFields()))
-          .append('\t').append(String.join(",", shape.searchableFields()))
+          .append('\t') // Reserved column in the original TSV layout
           .append('\n');
         List<FieldDef> fields = shape.fields();
         for (int i = 0; i < fields.size(); i++) {
@@ -96,8 +96,7 @@ public final class CodecBindingCaptureTool {
               .append('\t').append(typeName(f.javaType()))
               .append('\t').append(f.kind())
               .append('\t').append(f.nullable())
-              .append('\t').append(f.searchType() == null ? "" : f.searchType())
-              .append('\t').append(f.vectorDimension())
+              .append("\t\t0") // Preserve the two reserved columns before the record index
               .append('\t').append(f.recordIndex())
               .append('\t').append(f.mergeMode())
               .append('\t').append(f.sentinelValue())

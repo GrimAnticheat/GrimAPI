@@ -4,7 +4,6 @@ import ac.grim.grimac.api.storage.codec.EncodeShape;
 import ac.grim.grimac.api.storage.codec.EncodeShape.FieldDef;
 import ac.grim.grimac.api.storage.codec.FieldKind;
 import ac.grim.grimac.api.storage.codec.MergeMode;
-import ac.grim.grimac.api.storage.codec.SearchType;
 import org.jetbrains.annotations.ApiStatus;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -102,7 +101,7 @@ public final class CapturedBindings {
         int version = 1;
         Class<?>[] ctorParamTypes = new Class<?>[0];
         String idField = null, timestampField = null;
-        List<String> partition = List.of(), indexed = List.of(), searchable = List.of();
+        List<String> partition = List.of(), indexed = List.of();
         List<FieldDef> fields = new ArrayList<>();
         List<String> accessorNames = new ArrayList<>();
 
@@ -120,17 +119,14 @@ public final class CapturedBindings {
                     timestampField = t[2].isEmpty() ? null : t[2];
                     partition = csv(t[3]);
                     indexed = csv(t[4]);
-                    searchable = csv(t[5]);
                 }
                 case "F" -> {
-                    SearchType st = t[5].isEmpty() ? null : SearchType.valueOf(t[5]);
+                    // Columns 5 and 6 are reserved in the original TSV layout.
                     fields.add(new FieldDef(
                         t[1],                       // encoded name
                         resolveType(t[2]),          // java type
                         FieldKind.valueOf(t[3]),    // kind
                         Boolean.parseBoolean(t[4]), // nullable
-                        st,                         // search type
-                        Integer.parseInt(t[6]),     // vector dimension
                         Integer.parseInt(t[7]),     // record index
                         MergeMode.valueOf(t[8]),    // merge mode
                         Long.parseLong(t[9])));     // sentinel value
@@ -142,7 +138,7 @@ public final class CapturedBindings {
         if (recordFqcn == null) throw new IllegalStateException("codec-binding block missing R line: " + block);
 
         EncodeShape shape = new EncodeShape(
-            idField, timestampField, partition, indexed, searchable, fields, totalComponents);
+            idField, timestampField, partition, indexed, fields, totalComponents);
         RecordLayout layout = new RecordLayout(accessorNames.toArray(new String[0]), ctorParamTypes, version);
         out.put(recordFqcn, new Captured(shape, layout));
     }

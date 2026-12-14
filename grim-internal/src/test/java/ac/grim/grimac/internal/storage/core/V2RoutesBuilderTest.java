@@ -1,16 +1,13 @@
 package ac.grim.grimac.internal.storage.core;
 
 import ac.grim.grimac.api.storage.backend.ApiVersion;
-import ac.grim.grimac.api.storage.backend.AdminAdapter;
 import ac.grim.grimac.api.storage.backend.BackendContext;
 import ac.grim.grimac.api.storage.backend.BackendException;
-import ac.grim.grimac.api.storage.backend.BackendV2;
+import ac.grim.grimac.api.storage.backend.Backend;
 import ac.grim.grimac.api.storage.backend.KindAdapter;
-import ac.grim.grimac.api.storage.backend.SearchAdapter;
 import ac.grim.grimac.api.storage.backend.StorageEventHandler;
-import ac.grim.grimac.api.storage.backend.TxAdapter;
 import ac.grim.grimac.api.storage.category.Capability;
-import ac.grim.grimac.api.storage.category.Categories;
+import ac.grim.grimac.api.storage.category.BuiltinStores;
 import ac.grim.grimac.api.storage.category.Category;
 import ac.grim.grimac.api.storage.kind.DataKind;
 import ac.grim.grimac.api.storage.kind.Operation;
@@ -43,14 +40,14 @@ class V2RoutesBuilderTest {
         V2Routes.Builder b = V2Routes.builder();
 
         // First register succeeds.
-        b.register(Categories.SESSION, StoreId.grim("sessions"), V2BuiltinKinds.sessions(), backend);
+        b.register(BuiltinStores.SESSIONS, StoreId.grim("sessions"), V2BuiltinKinds.sessions(), backend);
 
         // Second register with the same Category instance throws.
         IllegalStateException ex = assertThrows(IllegalStateException.class,
-            () -> b.register(Categories.SESSION,
+            () -> b.register(BuiltinStores.SESSIONS,
                 StoreId.grim("sessions_alt"), V2BuiltinKinds.sessions(), new StubBackend("backend-b")));
 
-        assertTrue(ex.getMessage().contains("duplicate v2 route registration"),
+        assertTrue(ex.getMessage().contains("duplicate route registration"),
             "exception message should describe the duplicate: " + ex.getMessage());
         assertTrue(ex.getMessage().contains("backend-a"),
             "exception message should name the existing backend: " + ex.getMessage());
@@ -63,11 +60,11 @@ class V2RoutesBuilderTest {
     void differentCategoriesCoexist() {
         StubBackend backend = new StubBackend("backend-a");
         V2Routes.Builder b = V2Routes.builder();
-        b.register(Categories.SESSION, StoreId.grim("sessions"), V2BuiltinKinds.sessions(), backend);
-        b.register(Categories.PLAYER_IDENTITY, StoreId.grim("players"), V2BuiltinKinds.players(), backend);
+        b.register(BuiltinStores.SESSIONS, StoreId.grim("sessions"), V2BuiltinKinds.sessions(), backend);
+        b.register(BuiltinStores.PLAYER_IDENTITIES, StoreId.grim("players"), V2BuiltinKinds.players(), backend);
         V2Routes built = b.build();
-        V2Routes.Route<?> sessionRoute = built.routeFor(Categories.SESSION);
-        V2Routes.Route<?> playerRoute  = built.routeFor(Categories.PLAYER_IDENTITY);
+        V2Routes.Route<?> sessionRoute = built.routeFor(BuiltinStores.SESSIONS);
+        V2Routes.Route<?> playerRoute  = built.routeFor(BuiltinStores.PLAYER_IDENTITIES);
         assertTrue(sessionRoute != null && playerRoute != null,
             "both routes should resolve");
         assertTrue(sessionRoute.storeId().equals(StoreId.grim("sessions")),
@@ -116,14 +113,10 @@ class V2RoutesBuilderTest {
         @Override public @NotNull java.util.function.Supplier<Object> newEvent() { return Object::new; }
         @Override public @NotNull Class<?> queryResultType() { return Object.class; }
         @Override public @NotNull EnumSet<Capability> requiredCapabilities() { return EnumSet.noneOf(Capability.class); }
-        @Override @SuppressWarnings({"deprecation", "removal"})
-        public @NotNull ac.grim.grimac.api.storage.category.AccessPattern accessPattern() {
-            return ac.grim.grimac.api.storage.category.AccessPattern.INDEXED_KV;
-        }
     }
 
     // ---- Minimal stub backend ----
-    private static final class StubBackend implements BackendV2 {
+    private static final class StubBackend implements Backend {
         private final String id;
         StubBackend(String id) { this.id = id; }
 
@@ -133,9 +126,6 @@ class V2RoutesBuilderTest {
         @Override public void init(@NotNull BackendContext ctx) {}
         @Override public void flush() {}
         @Override public void close() {}
-        @Override public @NotNull Optional<SearchAdapter> searchAdapter() { return Optional.empty(); }
-        @Override public @NotNull Optional<TxAdapter> txAdapter() { return Optional.empty(); }
-        @Override public @NotNull Optional<AdminAdapter> adminAdapter() { return Optional.empty(); }
         @Override public <X> @NotNull Optional<X> unwrap(@NotNull Class<X> type) { return Optional.empty(); }
 
         @Override

@@ -15,16 +15,12 @@ import java.lang.annotation.Target;
  * <p>
  * Use for record components that live only in memory:
  * <ul>
- *   <li>Future-feature stubs whose serialisation isn't designed yet
- *       (e.g. {@code SessionRecord.sessionBlobs} before the Blob/SessionBlob
- *       Kind lands).</li>
  *   <li>Computed/cached fields that derive from other components.</li>
- *   <li>Anything whose Java type the codec can't encode (collections,
- *       arbitrary objects without their own codec).</li>
+ *   <li>Fields whose Java type is intentionally kept out of persistence.</li>
  * </ul>
  * Mutually exclusive with every other field-role annotation
  * ({@link Id}, {@link Partition}, {@link Timestamp}, {@link Indexed},
- * {@link Searchable}, {@link Value}). The codec rejects {@code @Transient}
+ * {@link Value}). The codec rejects {@code @Transient}
  * combined with any of those at introspection time.
  */
 @ApiStatus.Experimental
